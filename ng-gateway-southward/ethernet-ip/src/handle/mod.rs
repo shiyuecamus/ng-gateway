@@ -147,7 +147,6 @@ impl EthernetIpHandle {
                 options,
                 WriteLimits {
                     value_bytes: self.inner.config.max_variable_bytes,
-                    working_bytes: self.inner.config.max_pending_bytes,
                 },
             )
             .await
@@ -268,6 +267,11 @@ impl SouthwardHandle for EthernetIpHandle {
             self.inner.config.max_response_bytes,
             self.inner.config.max_points,
         )?;
+        if bytes > self.inner.config.max_pending_bytes {
+            return Err(DriverError::ResourceExhausted {
+                resource: "CIP control working capacity".into(),
+            });
+        }
         let _working =
             self.staging
                 .reserve(bytes)

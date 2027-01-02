@@ -10,8 +10,7 @@ use futures::{
 use crate::{
     connection::Authentication,
     connection_manager::{
-        BrokerAddress, BrokerRoute, ConnectionManager, ConnectionRetryOptions,
-        OperationRetryOptions, TlsOptions,
+        BrokerAddress, ConnectionManager, ConnectionRetryOptions, OperationRetryOptions, TlsOptions,
     },
     consumer::{ConsumerBuilder, ConsumerOptions, InitialPosition},
     error::{ConnectionError, Error},
@@ -181,8 +180,7 @@ impl<Exe: Executor> Pulsar<Exe> {
         operation_retry_parameters: Option<OperationRetryOptions>,
         tls_options: Option<TlsOptions>,
         outbound_channel_size: Option<usize>,
-        max_frame_bytes: Option<usize>,
-        request_limits: Option<crate::RequestLimits>,
+        max_frame_bytes: usize,
         executor: Exe,
     ) -> Result<Self, Error> {
         let url: String = url.into();
@@ -197,7 +195,6 @@ impl<Exe: Executor> Pulsar<Exe> {
             tls_options,
             outbound_channel_size,
             max_frame_bytes,
-            request_limits,
             executor.clone(),
         )
         .await?;
@@ -209,7 +206,7 @@ impl<Exe: Executor> Pulsar<Exe> {
         let res = executor.spawn(Box::pin(async move {
             while let Some(()) = interval.next().await {
                 if let Some(strong_manager) = weak_manager.upgrade() {
-                    strong_manager.check_connections();
+                    strong_manager.check_connections().await;
                 } else {
                     // if all the strong references to the manager were dropped,
                     // we can stop the task
@@ -261,8 +258,7 @@ impl<Exe: Executor> Pulsar<Exe> {
             operation_retry_options: None,
             tls_options: None,
             outbound_channel_size: None,
-            max_frame_bytes: None,
-            request_limits: None,
+            max_frame_bytes: u32::MAX as usize,
             executor,
         }
     }
@@ -343,16 +339,10 @@ impl<Exe: Executor> Pulsar<Exe> {
     /// ```
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn lookup_topic<S: Into<String>>(&self, topic: S) -> Result<BrokerAddress, Error> {
-        self.lookup_topic_route(topic)
+        self.service_discovery
+            .lookup_topic(topic)
             .await
-            .map(|route| route.address.clone())
-    }
-
-    pub(crate) async fn lookup_topic_route<S: Into<String>>(
-        &self,
-        topic: S,
-    ) -> Result<Arc<BrokerRoute>, Error> {
-        Ok(self.service_discovery.lookup_topic_route(topic).await?)
+            .map_err(|e| e.into())
     }
 
     /// gets the number of partitions for a partitioned topic
@@ -389,22 +379,10 @@ impl<Exe: Executor> Pulsar<Exe> {
         &self,
         topic: S,
     ) -> Result<Vec<(String, BrokerAddress)>, Error> {
-        Ok(self
-            .lookup_partitioned_topic_routes(topic)
-            .await?
-            .into_iter()
-            .map(|(topic, route)| (topic, route.address.clone()))
-            .collect())
-    }
-
-    pub(crate) async fn lookup_partitioned_topic_routes<S: Into<String>>(
-        &self,
-        topic: S,
-    ) -> Result<Vec<(String, Arc<BrokerRoute>)>, Error> {
-        Ok(self
-            .service_discovery
-            .lookup_partitioned_topic_routes(topic)
-            .await?)
+        self.service_discovery
+            .lookup_partitioned_topic(topic)
+            .await
+            .map_err(|e| e.into())
     }
 
     /// gets the list of topics from a namespace
@@ -516,8 +494,7 @@ pub struct PulsarBuilder<Exe: Executor> {
     operation_retry_options: Option<OperationRetryOptions>,
     tls_options: Option<TlsOptions>,
     outbound_channel_size: Option<usize>,
-    max_frame_bytes: Option<usize>,
-    request_limits: Option<crate::RequestLimits>,
+    max_frame_bytes: usize,
     executor: Exe,
 }
 
@@ -622,16 +599,10 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
         self
     }
 
-    /// Limit complete inbound and outbound frames, including the four-byte size prefix.
-    /// The limit is validated before any connection is opened.
+    /// Limit every wire frame (including its length prefix) and decoded payload in bytes.
+    /// The same limit applies to new broker connections and reconnections.
     pub fn with_max_frame_bytes(mut self, limit: usize) -> Self {
-        self.max_frame_bytes = Some(limit);
-        self
-    }
-
-    /// Bound outstanding correlation owners and prioritized control messages per connection.
-    pub fn with_request_limits(mut self, limits: crate::RequestLimits) -> Self {
-        self.request_limits = Some(limits);
+        self.max_frame_bytes = limit;
         self
     }
 
@@ -646,10 +617,12 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
             tls_options,
             outbound_channel_size,
             max_frame_bytes,
-            request_limits,
             executor,
         } = self;
 
+        if !(8..=u32::MAX as usize).contains(&max_frame_bytes) {
+            return Err(Error::Custom("invalid Pulsar frame limit".into()));
+        }
         let pulsar = Pulsar::new(
             url,
             auth_provider.map(|p| Arc::new(Mutex::new(p))),
@@ -658,7 +631,6 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
             tls_options,
             outbound_channel_size,
             max_frame_bytes,
-            request_limits,
             executor,
         )
         .await?;

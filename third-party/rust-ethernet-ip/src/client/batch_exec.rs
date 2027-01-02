@@ -25,22 +25,6 @@ struct PreparedArrayClassification {
 }
 
 impl EipClient {
-    /// Fixed owned array storage for one typed read admission and its ordered output.
-    /// Packet/path buffers, value payloads, metadata and allocator internals are separate.
-    pub fn typed_read_storage_bytes(count: usize) -> crate::error::Result<usize> {
-        let per_target = 2 * std::mem::size_of::<PreparedBatchOperation>()
-            + std::mem::size_of::<ReadTarget<'_>>()
-            + std::mem::size_of::<usize>()
-            + std::mem::size_of::<Option<BatchError>>()
-            + std::mem::size_of::<Option<ReadObservation>>()
-            + std::mem::size_of::<ReadObservation>()
-            + std::mem::size_of::<&[u8]>()
-            + std::mem::size_of::<Vec<u8>>();
-        count.checked_mul(per_target).ok_or_else(|| {
-            crate::error::EtherNetIpError::Protocol("Typed read storage overflow".into())
-        })
-    }
-
     /// Read one already bounded physical batch without changing the configured storage contract.
     /// This path never retries schema drift and preserves leaf status before value conversion.
     pub async fn read_typed_batch(
@@ -475,6 +459,18 @@ impl EipClient {
                                         self.typed_leaf_failure(error, &mut failure_response)?
                                     }
                                 }
+                            } else if target.text
+                                && target.binary
+                                && wire_type == Some(values::UDT)
+                                && !raw[2..]
+                                    .starts_with(&values::STANDARD_STRING_HANDLE.to_le_bytes())
+                            {
+                                // The binary projection already owns this opaque UDT. Generic
+                                // decoding would duplicate it without producing a text value.
+                                Err(BatchError::DataTypeMismatch {
+                                    expected: "STRING".into(),
+                                    actual: "opaque UDT".into(),
+                                })
                             } else if !target.text
                                 && target.binary
                                 && matches!(wire_type, Some(0xA0 | 0x02A0))

@@ -1504,7 +1504,7 @@ impl EipClient {
             value_codec,
             schema_limits,
         } = policy;
-        schema_limits.storage_bytes()?;
+        schema_limits.validate()?;
         if messaging_mode == MessagingMode::DirectCip && route.is_some() {
             return Err(EtherNetIpError::Protocol(
                 "Direct CIP cannot carry a backplane route".into(),

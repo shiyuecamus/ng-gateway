@@ -12,9 +12,7 @@ use futures::{future::try_join_all, Stream};
 use regex::Regex;
 
 use crate::{
-    consumer::{
-        builder::TopicResolution, config::ConsumerConfig, message::Message, topic::TopicConsumer,
-    },
+    consumer::{config::ConsumerConfig, message::Message, topic::TopicConsumer},
     error::{ConnectionError, ConsumerError},
     message::proto::{MessageIdData, Schema},
     proto,
@@ -27,7 +25,6 @@ use crate::{
 pub struct MultiTopicConsumer<T: DeserializeMessage, Exe: Executor> {
     pub(super) namespace: String,
     pub(super) topic_regex: Option<Regex>,
-    pub(super) topic_resolution: TopicResolution,
     pub(super) pulsar: Pulsar<Exe>,
     pub(super) consumers: BTreeMap<String, Pin<Box<TopicConsumer<T, Exe>>>>,
     pub(super) topics: VecDeque<String>,
@@ -36,7 +33,7 @@ pub struct MultiTopicConsumer<T: DeserializeMessage, Exe: Executor> {
     pub(super) new_consumers: Option<
         Pin<Box<dyn Future<Output = Result<Vec<TopicConsumer<T, Exe>>, Error>> + Send + Sync>>,
     >,
-    pub(super) refresh: Pin<Box<dyn Stream<Item = ()> + Send + Sync>>,
+    pub(super) refresh: Option<Pin<Box<dyn Stream<Item = ()> + Send + Sync>>>,
     pub(super) config: ConsumerConfig,
     // Stats on disconnected consumers to keep metrics correct
     pub(super) disc_messages_received: u64,
@@ -113,16 +110,11 @@ impl<T: DeserializeMessage, Exe: Executor> MultiTopicConsumer<T, Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn close(&mut self) -> Result<(), Error> {
-        let mut failure = None;
         for consumer in self.consumers.values_mut() {
-            if let Err(error) = consumer.close().await {
-                if matches!(self.topic_resolution, TopicResolution::Partitioned) {
-                    return Err(error);
-                }
-                failure.get_or_insert(error);
-            }
+            consumer.close().await?;
         }
-        failure.map_or(Ok(()), Err)
+
+        Ok(())
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -151,34 +143,18 @@ impl<T: DeserializeMessage, Exe: Executor> MultiTopicConsumer<T, Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn update_topics(&mut self) {
-        let topic_resolution = self.topic_resolution;
-        let exact = matches!(topic_resolution, TopicResolution::Exact);
-        let (mut topics, existing_topics, topic_regex) = if exact {
-            if self.new_consumers.is_some() {
-                return;
-            }
-            let missing: VecDeque<_> = self
-                .topics
-                .iter()
-                .filter(|topic| !self.consumers.contains_key(*topic))
-                .cloned()
-                .collect();
-            if missing.is_empty() {
-                return;
-            }
-            (missing, VecDeque::new(), None)
-        } else {
-            (
-                self.topics.clone(),
-                self.existing_topics.clone(),
-                self.topic_regex.clone(),
-            )
-        };
+        let existing_topics = self.existing_topics.clone();
         let consumer_config = self.config.clone();
         let pulsar = self.pulsar.clone();
+        let topic_regex = self.topic_regex.clone();
         let namespace = self.namespace.clone();
 
+        // 1. get topics
+        // 1.1 original topics from builder
+        let mut topics = self.topics.clone();
+
         self.new_consumers = Some(Box::pin(async move {
+            // 1.2 append topics which match `topic_regex`
             if let Some(regex) = topic_regex {
                 let all_topics = pulsar
                     .get_topics_of_namespace(
@@ -198,28 +174,26 @@ impl<T: DeserializeMessage, Exe: Executor> MultiTopicConsumer<T, Exe> {
                 topics.append(&mut matched_topics);
             }
 
-            let topics = topic_resolution.resolve(&pulsar, topics).await?;
+            // 2. lookup partitioned topic
+            let topics = try_join_all(
+                topics
+                    .into_iter()
+                    .map(|topic| pulsar.lookup_partitioned_topic(topic)),
+            )
+            .await?
+            .into_iter()
+            .flatten();
 
             // 3. create consumers
-            let mut consumers = try_join_all(
+            let consumers = try_join_all(
                 topics
                     .into_iter()
                     .filter(|(t, _)| !existing_topics.contains(t))
                     .map(|(topic, addr)| {
-                        TopicConsumer::new(
-                            pulsar.clone(),
-                            topic,
-                            addr,
-                            consumer_config.clone(),
-                            topic_resolution,
-                            None,
-                        )
+                        TopicConsumer::new(pulsar.clone(), topic, addr, consumer_config.clone())
                     }),
             )
             .await?;
-            for consumer in &mut consumers {
-                consumer.finish_build();
-            }
             if !consumers.is_empty() {
                 let topics: Vec<String> = consumers.iter().map(|c| c.topic()).collect();
                 info!(
@@ -359,7 +333,7 @@ impl<T: DeserializeMessage, Exe: Executor> Debug for MultiTopicConsumer<T, Exe> 
         write!(
             f,
             "MultiTopicConsumer({:?}, {:?})",
-            self.namespace, self.topic_regex
+            &self.namespace, &self.topic_regex
         )
     }
 }
@@ -385,7 +359,11 @@ impl<T: 'static + DeserializeMessage, Exe: Executor> Stream for MultiTopicConsum
             }
         }
 
-        if let Poll::Ready(Some(_)) = self.refresh.as_mut().poll_next(cx) {
+        if self
+            .refresh
+            .as_mut()
+            .is_some_and(|s| matches!(s.as_mut().poll_next(cx), Poll::Ready(Some(_))))
+        {
             self.update_topics();
             return self.poll_next(cx);
         }
@@ -402,21 +380,14 @@ impl<T: 'static + DeserializeMessage, Exe: Executor> Stream for MultiTopicConsum
                 .get_mut(&topic)
                 .map(|c| c.as_mut().poll_next(cx))
             {
+                if self.refresh.is_none() && matches!(item, Poll::Ready(None | Some(Err(_)))) {
+                    // Exact consumers have no refresh task that could restore a dropped route.
+                    self.existing_topics.push_back(topic);
+                    return item;
+                }
                 match item {
                     Poll::Pending => {}
                     Poll::Ready(Some(Ok(msg))) => result = Some(msg),
-                    Poll::Ready(None)
-                        if matches!(self.topic_resolution, TopicResolution::Exact) =>
-                    {
-                        self.existing_topics.push_back(topic);
-                        return Poll::Ready(Some(Err(ConsumerError::Closed.into())));
-                    }
-                    Poll::Ready(Some(Err(error)))
-                        if matches!(self.topic_resolution, TopicResolution::Exact) =>
-                    {
-                        self.existing_topics.push_back(topic);
-                        return Poll::Ready(Some(Err(error)));
-                    }
                     Poll::Ready(None) => {
                         error!("Unexpected end of stream for pulsar topic {}", topic);
                         topics_to_remove.push(topic.clone());

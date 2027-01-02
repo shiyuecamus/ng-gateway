@@ -75,7 +75,7 @@ fn native_connect_refusal_keeps_auth_tls_and_transient_failures_distinct() {
 async fn native_connect_auth_rejection_is_not_flattened_to_retryable_runtime_error() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let config: PulsarConnectionConfig = serde_json::from_value(serde_json::json!({
-        "serviceUrl": format!("pulsar://localhost:{}", listener.local_addr()?.port()), "maxAsyncTasks": 16, "maxBlockingTasks": 2
+        "serviceUrl": format!("pulsar://{}", listener.local_addr()?)
     }))?;
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
@@ -93,7 +93,7 @@ async fn native_connect_auth_rejection_is_not_flattened_to_retryable_runtime_err
         )?;
         assert_eq!(command.r#type, Type::Connect as i32);
         let connect = command.connect.as_ref().ok_or("missing CONNECT body")?;
-        assert_eq!(connect.protocol_version, Some(ProtocolVersion::V14 as i32));
+        assert_eq!(connect.protocol_version, Some(ProtocolVersion::V17 as i32));
         assert_eq!(
             connect
                 .feature_flags
@@ -122,15 +122,12 @@ async fn native_connect_auth_rejection_is_not_flattened_to_retryable_runtime_err
         }
         TestResult::Ok(())
     });
-    let original = ByteBudget::try_new(1024 * 1024)?;
-    let idle = original.used_bytes();
-    let attempt = PulsarAttempt::new(&original, &config, CancellationToken::new()).await?;
     let result = time::timeout(
         Duration::from_secs(5),
-        attempt.connect(
+        connect(
             &config,
-            &PulsarProducerConfig::default(),
             Path::new(env!("CARGO_MANIFEST_DIR")),
+            &CancellationToken::new(),
         ),
     )
     .await?;
@@ -138,21 +135,17 @@ async fn native_connect_auth_rejection_is_not_flattened_to_retryable_runtime_err
         result,
         Err(NorthwardError::AuthenticationFailed { .. })
     ));
-    attempt.shutdown().await?;
-    drop(attempt);
     peer.await??;
-    assert_eq!(original.used_bytes(), idle);
     Ok(())
 }
 
 /// The real client negotiates refresh and answers repeated broker challenges on its control plane.
 #[tokio::test]
-async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges() -> TestResult {
+async fn authenticated_connect_negotiates_v17_and_answers_broker_auth_challenges() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let config: PulsarConnectionConfig = serde_json::from_value(serde_json::json!({
         "serviceUrl": format!("pulsar://{}", listener.local_addr()?),
-        "auth": {"mode": "token", "token": "owned-unit-token"},
-        "maxAsyncTasks": 16, "maxBlockingTasks": 2
+        "auth": {"mode": "token", "token": "owned-unit-token"}
     }))?;
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
@@ -160,7 +153,7 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
             .await?
             .connect
             .ok_or("missing native CONNECT")?;
-        assert_eq!(connect.protocol_version, Some(ProtocolVersion::V14 as i32));
+        assert_eq!(connect.protocol_version, Some(ProtocolVersion::V17 as i32));
         assert_eq!(
             connect
                 .feature_flags
@@ -178,7 +171,7 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
                 r#type: Type::Connected as i32,
                 connected: Some(CommandConnected {
                     server_version: "owned-peer".into(),
-                    protocol_version: Some(ProtocolVersion::V14 as i32),
+                    protocol_version: Some(ProtocolVersion::V17 as i32),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -220,7 +213,7 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
             let response = command
                 .auth_response
                 .ok_or("missing native AUTH_RESPONSE")?;
-            assert_eq!(response.protocol_version, Some(ProtocolVersion::V14 as i32));
+            assert_eq!(response.protocol_version, Some(ProtocolVersion::V17 as i32));
             assert!(response.client_version.is_some());
             let data = response
                 .response
@@ -233,23 +226,17 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
         }
         TestResult::Ok(())
     });
-    let original = ByteBudget::try_new(1024 * 1024)?;
-    let idle = original.used_bytes();
-    let attempt = PulsarAttempt::new(&original, &config, CancellationToken::new()).await?;
     let client = time::timeout(
         Duration::from_secs(3),
-        attempt.connect(
+        connect(
             &config,
-            &PulsarProducerConfig::default(),
             Path::new(env!("CARGO_MANIFEST_DIR")),
+            &CancellationToken::new(),
         ),
     )
     .await??;
     time::timeout(Duration::from_secs(3), peer).await???;
-    attempt.shutdown().await?;
     drop(client);
-    drop(attempt);
-    assert_eq!(original.used_bytes(), idle);
     Ok(())
 }
 
@@ -280,13 +267,13 @@ async fn write_command(stream: &mut TcpStream, command: BaseCommand) -> TestResu
     Ok(())
 }
 
-/// Cancelling an actual unfinished handshake closes its stream and joins the same native scope.
+/// Cancelling an unfinished handshake releases the peer socket promptly.
 #[tokio::test]
 async fn cancelled_native_client_build_does_not_wait_for_an_unbounded_retry_or_handshake(
 ) -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let config: PulsarConnectionConfig = serde_json::from_value(serde_json::json!({
-        "serviceUrl": format!("pulsar://{}", listener.local_addr()?), "maxAsyncTasks": 16, "maxBlockingTasks": 2
+        "serviceUrl": format!("pulsar://{}", listener.local_addr()?)
     }))?;
     let (accepted, observed) = oneshot::channel();
     let peer = tokio::spawn(async move {
@@ -307,13 +294,9 @@ async fn cancelled_native_client_build_does_not_wait_for_an_unbounded_retry_or_h
         );
         TestResult::Ok(())
     });
-    let original = ByteBudget::try_new(1024 * 1024)?;
-    let idle = original.used_bytes();
     let cancel = CancellationToken::new();
-    let attempt = PulsarAttempt::new(&original, &config, cancel.clone()).await?;
-    let producer = PulsarProducerConfig::default();
     {
-        let connected = attempt.connect(&config, &producer, Path::new(env!("CARGO_MANIFEST_DIR")));
+        let connected = connect(&config, Path::new(env!("CARGO_MANIFEST_DIR")), &cancel);
         tokio::pin!(connected);
         tokio::select! {
             _ = &mut connected => return Err("unfinished handshake unexpectedly returned".into()),
@@ -324,10 +307,7 @@ async fn cancelled_native_client_build_does_not_wait_for_an_unbounded_retry_or_h
             time::timeout(Duration::from_secs(2), &mut connected).await?,
             Err(NorthwardError::NotConnected)
         ));
-        attempt.shutdown().await?;
     }
     peer.await??;
-    drop(attempt);
-    assert_eq!(original.used_bytes(), idle);
     Ok(())
 }

@@ -10,7 +10,7 @@ use crate::{
     value_codec::{NativeValue, ScalarProjection},
 };
 use chrono::{DateTime, Utc};
-use futures::future::{poll_fn, BoxFuture};
+use futures::future::poll_fn;
 use ng_gateway_models::{
     collection::CollectionPlanCacheKey,
     sample::PointSample,
@@ -25,15 +25,10 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
 };
-use rust_ethernet_ip::{
-    client::{ReadObservation, ReadTarget},
-    error::EtherNetIpError,
-    BatchConfig, EipClient,
-};
+use rust_ethernet_ip::{client::ReadObservation, error::EtherNetIpError, BatchConfig};
 use std::{
-    alloc::Layout,
     borrow::Cow,
-    mem,
+    future::Future,
     ops::Range,
     sync::Arc,
     task::Poll,
@@ -44,11 +39,6 @@ use std::{
 struct ReadResult {
     range: Range<usize>,
     values: Vec<ReadObservation>,
-}
-
-/// A fixed bounded slot owns an explicitly measured boxed future.
-struct ReadSlot<'a> {
-    future: Option<BoxFuture<'a, DriverResult<ReadResult>>>,
 }
 
 impl EthernetIpHandle {
@@ -196,66 +186,37 @@ impl EthernetIpHandle {
         let batch_count = count.div_ceil(batch_size);
         let parallel = pool.len().min(batch_count);
         let value_bytes = self.inner.config.max_variable_bytes;
-        let first_range = 0..count.min(batch_size);
-        let first = self.read_batch(
-            Arc::clone(&pool),
-            context,
-            planning,
-            first_range,
-            value_bytes,
-        );
-        let future_bytes = Layout::for_value(&first)
-            .size()
-            .checked_mul(parallel)
-            .ok_or_else(|| invalid("native futures overflow"))?;
-        let result_bytes = EipClient::typed_read_storage_bytes(count)
-            .map_err(|error| invalid(&error.to_string()))?;
-        let target_bytes = Layout::array::<ReadTarget<'_>>(count)
-            .map_err(|_| invalid("native target descriptors overflow"))?
-            .size();
-        let payload_bytes = (0..count).try_fold(0usize, |sum, index| {
+        // An observation retains the read reply and possibly a later fragment or metadata
+        // failure. Each CIP additional-status field holds up to 255 two-octet words.
+        let status_bytes = (usize::from(u8::MAX) * 2).min(self.inner.config.max_response_bytes);
+        let mut payload_bytes = parallel
+            .checked_mul(batch_size)
+            .and_then(|slots| slots.min(count).checked_mul(2 * status_bytes))
+            .ok_or_else(|| invalid("CIP additional status capacity overflow"))?;
+        // Aliases share a physical value. A structured tag can retain both binary and text.
+        let mut active_payload = 0usize;
+        for index in 0..count {
             let target = planning.target(index, value_bytes)?;
-            let bytes = (if target.binary { target.value_bytes } else { 0 })
-                .checked_add(if target.text {
-                    profile.max_decoded_bytes()
-                } else {
-                    0
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(2 * usize::from(u8::MAX) * mem::size_of::<u16>() + 512)
-                })
-                .ok_or_else(|| invalid("native payload bound overflow"))?;
-            sum.checked_add(bytes)
-                .ok_or_else(|| invalid("native result payload overflow"))
-        })?;
-        let active_payload =
-            (0..count).try_fold(0usize, |maximum, index| -> DriverResult<usize> {
-                Ok(maximum.max(planning.target(index, value_bytes)?.value_bytes))
-            })?;
+            active_payload = active_payload.max(target.value_bytes);
+            if target.binary || !target.text {
+                payload_bytes = payload_bytes
+                    .checked_add(target.value_bytes)
+                    .ok_or_else(|| invalid("native result payload overflow"))?;
+            }
+            if target.text {
+                payload_bytes = payload_bytes
+                    .checked_add(profile.max_decoded_bytes())
+                    .ok_or_else(|| invalid("native decoded text overflow"))?;
+            }
+        }
         // Typed receive borrows the native CPF frame. Only one fragment accumulator per slot
         // can resize; its old and replacement buffers coexist with that one response frame.
-        let exchange_bytes = active_payload
+        let working = active_payload
             .checked_mul(2)
             .and_then(|bytes| bytes.checked_add(self.inner.config.max_response_bytes))
-            .and_then(|bytes| bytes.checked_add(504 * 4))
             .and_then(|bytes| bytes.checked_mul(parallel))
+            .and_then(|bytes| bytes.checked_add(payload_bytes))
             .ok_or_else(|| invalid("native exchange capacity overflow"))?;
-        let slots = Layout::array::<ReadSlot<'_>>(parallel)
-            .map_err(|_| invalid("native slots overflow"))?
-            .size();
-        let working = [
-            result_bytes,
-            target_bytes,
-            payload_bytes,
-            exchange_bytes,
-            future_bytes,
-            slots,
-        ]
-        .into_iter()
-        .try_fold(0usize, |sum, bytes| {
-            sum.checked_add(bytes)
-                .ok_or_else(|| invalid("native work overflow"))
-        })?;
         if planning
             .bytes()
             .checked_add(working)
@@ -274,7 +235,6 @@ impl EthernetIpHandle {
         let mut batches = (0..count)
             .step_by(batch_size)
             .map(|start| start..count.min(start + batch_size));
-        let _first_consumed = batches.next();
         let mut reads = Vec::new();
         reads
             .try_reserve_exact(parallel)
@@ -282,31 +242,26 @@ impl EthernetIpHandle {
         if reads.capacity() != parallel {
             return Err(invalid("native slot capacity contract changed"));
         }
-        reads.push(ReadSlot {
-            future: Some(Box::pin(first)),
-        });
-        for batch in batches.by_ref().take(parallel - 1) {
-            reads.push(ReadSlot {
-                future: Some(Box::pin(self.read_batch(
-                    Arc::clone(&pool),
-                    context,
-                    planning,
-                    batch,
-                    value_bytes,
-                ))),
-            });
+        for batch in batches.by_ref().take(parallel) {
+            reads.push(Some(Box::pin(self.read_batch(
+                Arc::clone(&pool),
+                context,
+                planning,
+                batch,
+                value_bytes,
+            ))));
         }
         let mut cursor = 0usize;
         while let Some((slot, result)) = poll_fn(|cx| {
             let mut active = false;
             for offset in 0..reads.len() {
                 let index = (cursor + offset) % reads.len();
-                let Some(future) = reads[index].future.as_mut() else {
+                let Some(future) = reads[index].as_mut() else {
                     continue;
                 };
                 active = true;
                 if let Poll::Ready(result) = future.as_mut().poll(cx) {
-                    reads[index].future = None;
+                    reads[index] = None;
                     cursor = (index + 1) % reads.len();
                     return Poll::Ready(Some((index, result)));
                 }
@@ -324,7 +279,7 @@ impl EthernetIpHandle {
                 values,
             } = result?;
             if let Some(next) = batches.next() {
-                reads[slot].future = Some(Box::pin(self.read_batch(
+                reads[slot] = Some(Box::pin(self.read_batch(
                     Arc::clone(&pool),
                     context,
                     planning,

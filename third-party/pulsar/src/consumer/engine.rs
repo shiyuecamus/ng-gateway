@@ -1,3 +1,5 @@
+#[cfg(any(feature = "flate2", feature = "zstd"))]
+use std::io::Read;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -7,24 +9,26 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(feature = "zstd")]
+use zstd::zstd_safe;
 
-use futures::{channel::mpsc, SinkExt, Stream, StreamExt};
+use futures::{
+    channel::{mpsc, mpsc::UnboundedSender},
+    lock::Mutex,
+    SinkExt, StreamExt,
+};
 
 use crate::{
     connection::Connection,
     consumer::{
-        association::ConsumerOwner,
         batched_message_iterator::BatchedMessageIterator,
-        data::{DeadLetterPolicy, Delivery, EngineMessage},
-        message::DeliverySource,
+        data::{DeadLetterPolicy, EngineEvent, EngineMessage},
         options::ConsumerOptions,
     },
     error::{ConnectionError, ConsumerError},
-    executor::PayloadAdmission,
     message::{
-        combine_payload_owners,
         proto::{command_subscribe::SubType, MessageIdData},
-        InboundFrame, InboundPayload, Message as RawMessage,
+        Message as RawMessage,
     },
     producer::Message,
     proto,
@@ -36,38 +40,33 @@ use crate::{
 const SYSTEM_PROPERTY_REAL_TOPIC: &str = "REAL_TOPIC";
 const SYSTEM_PROPERTY_ORIGIN_MESSAGE_ID: &str = "ORIGIN_MESSAGE_ID";
 
-enum ReceivedEvent<Exe: Executor> {
-    Message(u64, Option<InboundFrame>),
-    EngineMessage(Option<EngineMessage<Exe>>),
-}
-
 pub struct ConsumerEngine<Exe: Executor> {
     client: Pulsar<Exe>,
     connection: Arc<Connection<Exe>>,
+    // A full data queue must not block acknowledgements or closing the active subscription.
+    pub(super) current: Arc<Mutex<Arc<Connection<Exe>>>>,
+    pub(super) closed: Arc<AtomicBool>,
     topic: String,
     subscription: String,
     sub_type: SubType,
     id: u64,
     name: Option<String>,
-    tx: mpsc::Sender<Result<Delivery, Error>>,
-    messages_rx: Option<mpsc::Receiver<InboundFrame>>,
+    tx: mpsc::Sender<Result<(MessageIdData, Payload), Error>>,
+    messages_rx: Option<mpsc::UnboundedReceiver<RawMessage>>,
     engine_rx: Option<mpsc::UnboundedReceiver<EngineMessage<Exe>>>,
-    event_rx: mpsc::Receiver<ReceivedEvent<Exe>>,
-    event_tx: mpsc::Sender<ReceivedEvent<Exe>>,
+    event_rx: mpsc::UnboundedReceiver<EngineEvent<Exe>>,
+    event_tx: UnboundedSender<EngineEvent<Exe>>,
     batch_size: u32,
     remaining_messages: i64,
     unacked_message_redelivery_delay: Option<Duration>,
     unacked_messages: HashMap<MessageIdData, Instant>,
     dead_letter_policy: Option<DeadLetterPolicy>,
     options: ConsumerOptions,
-    payload_admission: Option<PayloadAdmission>,
-    owner: Option<Arc<ConsumerOwner<Exe>>>,
-    source_generation: u64,
 }
 
 impl<Exe: Executor> ConsumerEngine<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    pub(crate) fn new(
+    pub fn new(
         client: Pulsar<Exe>,
         connection: Arc<Connection<Exe>>,
         topic: String,
@@ -75,20 +74,19 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         sub_type: SubType,
         id: u64,
         name: Option<String>,
-        tx: mpsc::Sender<Result<Delivery, Error>>,
-        messages_rx: mpsc::Receiver<InboundFrame>,
+        tx: mpsc::Sender<Result<(MessageIdData, Payload), Error>>,
+        messages_rx: mpsc::UnboundedReceiver<RawMessage>,
         engine_rx: mpsc::UnboundedReceiver<EngineMessage<Exe>>,
         batch_size: u32,
         unacked_message_redelivery_delay: Option<Duration>,
         dead_letter_policy: Option<DeadLetterPolicy>,
         options: ConsumerOptions,
-        owner: Option<Arc<ConsumerOwner<Exe>>>,
     ) -> ConsumerEngine<Exe> {
-        let (event_tx, event_rx) =
-            mpsc::channel(options.receiver_queue_size.unwrap_or(1000) as usize);
-        let payload_admission = client.executor.payload_admission();
+        let (event_tx, event_rx) = mpsc::unbounded();
         ConsumerEngine {
             client,
+            current: Arc::new(Mutex::new(Arc::clone(&connection))),
+            closed: Arc::default(),
             connection,
             topic,
             subscription,
@@ -106,17 +104,13 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             unacked_messages: HashMap::new(),
             dead_letter_policy,
             options,
-            payload_admission,
-            owner,
-            source_generation: 0,
         }
     }
 
-    fn register_source<E, M, R>(&self, mut rx: R, mapper: M) -> Result<(), ()>
+    fn register_source<E, M>(&self, mut rx: mpsc::UnboundedReceiver<E>, mapper: M) -> Result<(), ()>
     where
-        R: Stream<Item = E> + Send + Unpin + 'static,
         E: Send + 'static,
-        M: Fn(Option<E>) -> ReceivedEvent<Exe> + Send + Sync + 'static,
+        M: Fn(Option<E>) -> EngineEvent<Exe> + Send + Sync + 'static,
     {
         let mut event_tx = self.event_tx.clone();
 
@@ -145,11 +139,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         debug!("starting the consumer engine for topic {}", self.topic);
 
         loop {
-            if self
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.stopping.load(Ordering::Acquire))
-            {
+            if self.stopped() {
                 return Ok(());
             }
             if !self.connection.is_valid() {
@@ -159,20 +149,19 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         self.connection.id(),
                         err
                     );
+                    self.reconnect().await?;
                 }
-                self.reconnect().await?;
             }
 
             if let Some(messages_rx) = self.messages_rx.take() {
-                let generation = self.source_generation;
-                self.register_source(messages_rx, move |msg| {
-                    ReceivedEvent::Message(generation, msg)
-                })
-                .map_err(|_| Error::Custom(String::from("Error registering messages_rx source")))?;
+                self.register_source(messages_rx, |msg| EngineEvent::Message(msg))
+                    .map_err(|_| {
+                        Error::Custom(String::from("Error registering messages_rx source"))
+                    })?;
             }
 
             if let Some(engine_rx) = self.engine_rx.take() {
-                self.register_source(engine_rx, |msg| ReceivedEvent::EngineMessage(msg))
+                self.register_source(engine_rx, |msg| EngineEvent::EngineMessage(msg))
                     .map_err(|_| {
                         Error::Custom(String::from("Error registering engine_rx source"))
                     })?;
@@ -200,6 +189,9 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             // BatchMessage (1024) -> (batch_size = 1000, remaining_messages = 4294967096, no flow message trigger) [underflow on remaining messages - without the patch]
             // BatchMessage (1024) -> (batch_size = 1000, remaining_messages = -1124, flow message trigger, ask broker to send =>  batch_size - remaining_messages = 2124) [no underflow on remaining messages - with the patch]
             // ```
+            if self.stopped() {
+                return Ok(());
+            }
             if self.remaining_messages < (self.batch_size.div_ceil(2) as i64) {
                 match self
                     .connection
@@ -241,20 +233,14 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     // ```
                     debug!("consumer engine: timeout (1s)");
                 }
-                Ok(Some(ReceivedEvent::Message(generation, msg))) => {
-                    if generation != self.source_generation {
-                        continue;
-                    }
-                    debug!(
-                        "consumer engine: received command type {:?}",
-                        msg.as_ref().map(|frame| frame.message.command.r#type)
-                    );
+                Ok(Some(EngineEvent::Message(msg))) => {
+                    debug!("consumer engine: received event for {}", self.id);
                     let out = self.handle_message_opt(msg).await;
                     if let Some(res) = out {
                         return res;
                     }
                 }
-                Ok(Some(ReceivedEvent::EngineMessage(msg))) => {
+                Ok(Some(EngineEvent::EngineMessage(msg))) => {
                     debug!("consumer engine: received engine message");
                     let continue_loop = self.handle_ack_opt(msg).await;
                     if !continue_loop {
@@ -271,7 +257,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
     async fn handle_message_opt(
         &mut self,
-        message_opt: Option<InboundFrame>,
+        message_opt: Option<crate::message::Message>,
     ) -> Option<Result<(), Error>> {
         match message_opt {
             None => {
@@ -279,7 +265,25 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 None
             }
             Some(message) => {
-                match self.process_message(message).await {
+                let count = message
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| {
+                        debug!(
+                            "Consumer: received message payload, num_messages_in_batch = {:?}",
+                            payload.metadata.num_messages_in_batch
+                        );
+                        payload.metadata.num_messages_in_batch
+                    })
+                    .unwrap_or(1);
+                let result = if (1..=4096).contains(&count) {
+                    self.remaining_messages -= i64::from(count);
+                    self.process_message(message).await
+                } else {
+                    Err(ConnectionError::Decoding("invalid Pulsar batch size".into()).into())
+                };
+
+                match result {
                     // Continue
                     Ok(true) => None,
                     // End of Topic
@@ -363,27 +367,21 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn ack(&mut self, message_id: MessageIdData, cumulative: bool) {
-        let result = self
+        // FIXME: this does not handle cumulative acks
+        self.unacked_messages.remove(&message_id);
+        let res = self
             .connection
             .sender()
-            .send_ack(self.id, vec![message_id.clone()], cumulative)
+            .send_ack(self.id, vec![message_id], cumulative)
             .await;
-        match result {
-            Ok(()) => {
-                self.unacked_messages.remove(&message_id);
-            }
-            Err(error) => error!("ack error: {:?}", error),
+        if res.is_err() {
+            error!("ack error: {:?}", res);
         }
     }
 
     /// Process the message. Returns `true` if there are more messages to process
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn process_message(&mut self, frame: InboundFrame) -> Result<bool, Error> {
-        let InboundFrame {
-            metadata_owner,
-            command_owner,
-            message,
-        } = frame;
+    async fn process_message(&mut self, message: RawMessage) -> Result<bool, Error> {
         match message {
             RawMessage {
                 command:
@@ -418,14 +416,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     },
                 payload: Some(payload),
             } => {
-                self.process_payload(
-                    message,
-                    InboundPayload {
-                        payload,
-                        metadata_owner: combine_payload_owners(metadata_owner, command_owner),
-                    },
-                )
-                .await?;
+                self.process_payload(message, payload).await?;
             }
             RawMessage {
                 command: BaseCommand {
@@ -466,57 +457,149 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }
         Ok(true)
     }
+}
 
+impl Payload {
+    pub(crate) fn decompress(self, limit: usize) -> Result<Self, Error> {
+        let mut payload = self;
+        let compression = match payload.metadata.compression {
+            None => proto::CompressionType::None,
+            Some(compression) => proto::CompressionType::try_from(compression).map_err(|err| {
+                error!("unknown compression type: {}", compression);
+                Error::Consumer(ConsumerError::Io(std::io::Error::other(format!(
+                    "unknown compression type {compression}: {err}"
+                ))))
+            })?,
+        };
+
+        // Check the declaration before any decoder allocates its output.
+        let invalid = || ConnectionError::Decoding("invalid decoded payload size".into());
+        let size = match compression {
+            proto::CompressionType::None => payload.data.len(),
+            _ => payload.metadata.uncompressed_size.ok_or_else(invalid)? as usize,
+        };
+        if size > limit {
+            return Err(invalid().into());
+        }
+        let payload = match compression {
+            proto::CompressionType::None => payload,
+            proto::CompressionType::Lz4 => {
+                #[cfg(not(feature = "lz4"))]
+                {
+                    return Err(Error::Consumer(ConsumerError::Io(std::io::Error::other(
+                        "got a LZ4 compressed message but 'lz4' cargo feature is deactivated",
+                    ))));
+                }
+
+                #[cfg(feature = "lz4")]
+                {
+                    let decompressed_payload = lz4::block::decompress(
+                        &payload.data[..],
+                        Some(i32::try_from(size).map_err(|_| invalid())?),
+                    )
+                    .map_err(ConsumerError::Io)?;
+
+                    payload.data = decompressed_payload;
+                    payload
+                }
+            }
+            proto::CompressionType::Zlib => {
+                #[cfg(not(feature = "flate2"))]
+                {
+                    return Err(Error::Consumer(ConsumerError::Io(std::io::Error::other(
+                        "got a zlib compressed message but 'flate2' cargo feature is deactivated",
+                    ))));
+                }
+
+                #[cfg(feature = "flate2")]
+                {
+                    let decoder = flate2::read::ZlibDecoder::new(&payload.data[..]);
+                    let decompressed_payload =
+                        read_bounded(decoder, size).map_err(ConsumerError::Io)?;
+
+                    payload.data = decompressed_payload;
+                    payload
+                }
+            }
+            proto::CompressionType::Zstd => {
+                #[cfg(not(feature = "zstd"))]
+                {
+                    return Err(Error::Consumer(ConsumerError::Io(std::io::Error::other(
+                        "got a zstd compressed message but 'zstd' cargo feature is deactivated",
+                    ))));
+                }
+
+                #[cfg(feature = "zstd")]
+                {
+                    check_windows(&payload.data, limit).map_err(ConsumerError::Io)?;
+                    let mut decoder = zstd::stream::read::Decoder::with_buffer(&payload.data[..])
+                        .map_err(ConsumerError::Io)?;
+                    let window_log =
+                        (usize::BITS - limit.saturating_sub(1).leading_zeros()).clamp(10, 31);
+                    decoder
+                        .window_log_max(window_log)
+                        .map_err(ConsumerError::Io)?;
+                    let decompressed_payload =
+                        read_bounded(decoder, size).map_err(ConsumerError::Io)?;
+
+                    payload.data = decompressed_payload;
+                    payload
+                }
+            }
+            proto::CompressionType::Snappy => {
+                #[cfg(not(feature = "snap"))]
+                {
+                    return Err(Error::Consumer(ConsumerError::Io(std::io::Error::other(
+                        "got a Snappy compressed message but 'snap' cargo feature is deactivated",
+                    ))));
+                }
+
+                #[cfg(feature = "snap")]
+                {
+                    if snap::raw::decompress_len(&payload.data).map_err(|_| invalid())? != size {
+                        return Err(invalid().into());
+                    }
+                    let decompressed_payload = snap::raw::Decoder::new()
+                        .decompress_vec(&payload.data)
+                        .map_err(|_| invalid())?;
+
+                    payload.data = decompressed_payload;
+                    payload
+                }
+            }
+        };
+
+        if payload.data.len() != size {
+            return Err(invalid().into());
+        }
+        Ok(payload)
+    }
+}
+
+impl<Exe: Executor> ConsumerEngine<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn process_payload(
         &mut self,
         message: CommandMessage,
-        inbound: InboundPayload,
+        payload: Payload,
     ) -> Result<(), Error> {
-        let count = match self.options.message_limits {
-            Some(limits) => limits
-                .message_count(&inbound.payload.metadata)
-                .map_err(ConsumerError::Io)? as i64,
-            None => inbound.payload.metadata.num_messages_in_batch.unwrap_or(1) as i64,
-        };
-        self.remaining_messages -= count;
-        let InboundPayload {
-            metadata_owner,
-            payload,
-        } = inbound;
-        let mut payload =
-            payload.decompress(self.options.message_limits, self.payload_admission.as_ref())?;
-
-        let (mut batch, mut single) = if payload.metadata.num_messages_in_batch.is_some() {
+        let payload = payload.decompress(self.client.manager.max_frame_bytes)?;
+        // Split lazily so the envelope metadata is not copied 4096 times up front.
+        let (batch, single) = if payload.metadata.num_messages_in_batch.is_some() {
             (
-                Some(BatchedMessageIterator::new(
-                    message.message_id,
-                    InboundPayload {
-                        payload,
-                        metadata_owner,
-                    },
-                    self.payload_admission.as_ref(),
-                )?),
+                Some(BatchedMessageIterator::new(message.message_id, payload)?),
                 None,
             )
         } else {
-            payload.data_owner = combine_payload_owners(payload.data_owner.take(), metadata_owner);
             (None, Some((message.message_id, payload)))
         };
-        for (message_id, payload) in std::iter::from_fn(move || match &mut batch {
-            Some(batch) => batch.next(),
-            None => single.take(),
-        }) {
+        for (message_id, payload) in batch.into_iter().flatten().chain(single) {
             match (message.redelivery_count, &self.dead_letter_policy) {
                 (Some(redelivery_count), Some(dead_letter_policy))
                     if redelivery_count as usize >= dead_letter_policy.max_redeliver_count =>
                 {
                     // Send message to Dead Letter Topic and ack message in original topic
-                    let Payload {
-                        data,
-                        metadata,
-                        data_owner,
-                    } = payload;
+                    let Payload { data, metadata } = payload;
                     let mut properties = metadata
                         .properties
                         .into_iter()
@@ -547,7 +630,6 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         });
                     let message = Message {
                         payload: data,
-                        data_owner,
                         properties,
                         partition_key: metadata.partition_key,
                         partition_key_b64_encoded: metadata.partition_key_b64_encoded,
@@ -578,69 +660,49 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         message_id: MessageIdData,
         payload: Payload,
     ) -> Result<(), Error> {
-        let retained = self
-            .unacked_message_redelivery_delay
-            .map(|delay| (message_id.clone(), Instant::now() + delay));
-        let source = DeliverySource {
-            consumer: self.id,
-            generation: self.source_generation,
-            connection: self.connection.id(),
-        };
+        let now = Instant::now();
         self.tx
-            .send(Ok(Delivery {
-                id: message_id,
-                payload,
-                source,
-            }))
+            .send(Ok((message_id.clone(), payload)))
             .await
             .map_err(|e| {
                 error!("tx returned {:?}", e);
                 Error::Custom("tx closed".to_string())
             })?;
-        if let Some((id, deadline)) = retained {
-            self.unacked_messages.insert(id, deadline);
+        if let Some(duration) = self.unacked_message_redelivery_delay {
+            self.unacked_messages.insert(message_id, now + duration);
         }
         Ok(())
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn reconnect(&mut self) -> Result<(), Error> {
+        if self.stopped() {
+            return Ok(());
+        }
         debug!("reconnecting consumer for topic: {}", self.topic);
 
-        let owner = self.owner.clone();
-        let mut original = if let Some(owner) = &owner {
-            let original = owner.association.lock().await;
-            if owner.stopping.load(Ordering::Acquire) {
-                return Err(ConsumerError::Closed.into());
-            }
-            original.retire(self.id).await?;
-            Some(original)
-        } else {
-            if let Err(error) = self.connection.sender().close_consumer(self.id).await {
-                error!(
-                    "could not close consumer {} for topic {}: {}",
-                    self.id, self.topic, error
-                );
-            }
-            None
-        };
-        let broker_address = self.client.lookup_topic_route(&self.topic).await?;
-        if owner
-            .as_ref()
-            .is_some_and(|owner| owner.stopping.load(Ordering::Acquire))
-        {
-            return Err(ConsumerError::Closed.into());
+        // send CloseConsumer to server
+        // remove our resolver from the Connection consumers BTreeMap,
+        // stopping the current Message source
+        if let Err(e) = self.connection.sender().close_consumer(self.id).await {
+            error!(
+                "could not close consumer {:?}({}) for topic {}: {:?}",
+                self.name, self.id, self.topic, e
+            );
+        }
+        // should have logged "rx terminated" by now
+
+        if self.stopped() {
+            return Ok(());
+        }
+        let broker_address = self.client.lookup_topic(&self.topic).await?;
+        if self.stopped() {
+            return Ok(());
         }
 
-        let (connection, proof) = if let Some(original) = original.as_deref_mut() {
-            original.proof = Arc::new(AtomicBool::new(true));
-            (&mut original.connection, Some(&original.proof))
-        } else {
-            (&mut self.connection, None)
-        };
-        let subscribed = retry_subscribe_consumer(
+        let messages = retry_subscribe_consumer(
             &self.client,
-            connection,
+            &mut self.connection,
             broker_address,
             &self.topic,
             &self.subscription,
@@ -649,27 +711,25 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             &self.name,
             &self.options,
             self.batch_size,
-            proof,
+            || self.closed.load(Ordering::Acquire) || self.tx.is_closed(),
         )
-        .await;
-        let next = self
-            .source_generation
-            .checked_add(1)
-            .ok_or(ConsumerError::Closed)?;
-        if let Some(mut original) = original {
-            original.generation = next;
-            self.connection = Arc::clone(&original.connection);
-            if subscribed.is_err() {
-                original.retire(self.id).await?;
-            }
-        }
-        let messages = subscribed?;
+        .await?;
 
-        self.source_generation = next;
+        let mut current = self.current.lock().await;
+        if self.stopped() {
+            drop(current);
+            self.connection.sender().close_consumer(self.id).await?;
+            return Ok(());
+        }
+        *current = Arc::clone(&self.connection);
         self.remaining_messages = self.batch_size as i64;
         self.messages_rx = Some(messages);
 
         Ok(())
+    }
+
+    fn stopped(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.tx.is_closed()
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -677,13 +737,13 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         format!(
             "[{id} - {subscription}{name}: {topic}]",
             id = self.id,
-            subscription = self.subscription,
+            subscription = &self.subscription,
             name = self
                 .name
                 .as_ref()
                 .map(|s| format!("({s})"))
                 .unwrap_or_default(),
-            topic = self.topic
+            topic = &self.topic
         )
     }
 
@@ -707,13 +767,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
 impl<Exe: Executor> std::ops::Drop for ConsumerEngine<Exe> {
     fn drop(&mut self) {
-        if let Some(owner) = self.owner.take() {
-            let id = self.id;
-            let _ = self.client.executor.spawn(Box::pin(async move {
-                if let Err(error) = owner.close(id).await {
-                    error!("retire managed consumer {}: {}", id, error);
-                }
-            }));
+        if self.closed.load(Ordering::Acquire) {
             return;
         }
         let conn = self.connection.clone();
@@ -729,4 +783,40 @@ impl<Exe: Executor> std::ops::Drop for ConsumerEngine<Exe> {
             }
         }));
     }
+}
+
+#[cfg(any(feature = "flate2", feature = "zstd"))]
+fn read_bounded(source: impl std::io::Read, size: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source.take(size as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(feature = "zstd")]
+fn check_windows(mut data: &[u8], limit: usize) -> std::io::Result<()> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Zstd window");
+    // A single-pass decode may bypass the streaming decoder's window limit.
+    // Inspect each concatenated RFC 8878 frame, including single-segment frames.
+    while !data.is_empty() {
+        let magic = u32::from_le_bytes(*data.first_chunk().ok_or_else(invalid)?);
+        if magic == zstd_safe::MAGICNUMBER {
+            let window = if data.get(4).ok_or_else(invalid)? & 0x20 != 0 {
+                zstd_safe::get_frame_content_size(data)
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?
+            } else {
+                let descriptor = *data.get(5).ok_or_else(invalid)?;
+                let base = 1u64 << (10 + (descriptor >> 3));
+                base + (base / 8) * u64::from(descriptor & 7)
+            };
+            if window > limit as u64 {
+                return Err(invalid());
+            }
+        } else if magic & zstd_safe::MAGIC_SKIPPABLE_MASK != zstd_safe::MAGIC_SKIPPABLE_START {
+            return Err(invalid());
+        }
+        let size = zstd_safe::find_frame_compressed_size(data).map_err(|_| invalid())?;
+        data = data.get(size..).ok_or_else(invalid)?;
+    }
+    Ok(())
 }

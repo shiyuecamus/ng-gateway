@@ -48,12 +48,20 @@ async-std-runtime = [
     "native-tls",
     "async-native-tls",
 ]
+async-std-rustls-runtime = ["async-std-rustls-runtime-aws-lc-rs"]
 async-std-rustls-runtime-aws-lc-rs = [
     "async-std",
     "asynchronous-codec",
     "webpki-roots",
     "rustls/aws-lc-rs",
     "futures-rustls/aws-lc-rs",
+]
+async-std-rustls-runtime-ring = [
+    "async-std",
+    "asynchronous-codec",
+    "webpki-roots",
+    "rustls/ring",
+    "futures-rustls/ring",
 ]
 auth-oauth2 = [
     "openidconnect",
@@ -82,12 +90,20 @@ tokio-runtime = [
     "native-tls",
     "tokio-native-tls",
 ]
+tokio-rustls-runtime = ["tokio-rustls-runtime-aws-lc-rs"]
 tokio-rustls-runtime-aws-lc-rs = [
     "tokio",
     "tokio-util",
     "webpki-roots",
     "rustls/aws-lc-rs",
     "tokio-rustls/aws-lc-rs",
+]
+tokio-rustls-runtime-ring = [
+    "tokio",
+    "tokio-util",
+    "webpki-roots",
+    "rustls/ring",
+    "tokio-rustls/ring",
 ]
 
 [lib]
@@ -200,17 +216,14 @@ optional = true
 version = "^4.0.0"
 optional = true
 
-[dependencies.parking_lot]
-version = "0.12.5"
-
 [dependencies.pem]
 version = "^3.0.4"
 
 [dependencies.prost]
-version = "=0.14.4"
+version = "^0.14.4"
 
 [dependencies.prost-derive]
-version = "=0.14.4"
+version = "^0.14.4"
 
 [dependencies.rand]
 version = "^0.8.5"
@@ -319,7 +332,7 @@ features = [
 ]
 
 [build-dependencies.prost-build]
-version = "=0.14.4"
+version = "^0.14.4"
 
 [build-dependencies.protobuf-src]
 version = "^2.1.0"

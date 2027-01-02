@@ -69,14 +69,6 @@ impl Operation {
         })
     }
 
-    /// Owned shared metadata-counter layout for host preadmission of one operation.
-    /// The caller separately reserves its concrete injected authority and active waiter.
-    pub const fn storage_bytes() -> usize {
-        std::mem::size_of::<Mutex<Work>>()
-            + std::mem::size_of::<AtomicBool>()
-            + 4 * std::mem::size_of::<usize>()
-    }
-
     pub(super) fn begin_control(&mut self) {
         self.control_armed = false;
         self.writer_entered = Arc::new(AtomicBool::new(false));

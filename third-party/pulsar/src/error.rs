@@ -7,10 +7,7 @@ use std::{
     },
 };
 
-use crate::{
-    message::proto::ServerError,
-    producer::{ProducerAssociation, SendFuture},
-};
+use crate::{message::proto::ServerError, producer::SendFuture};
 
 #[derive(Debug)]
 pub enum Error {
@@ -103,40 +100,32 @@ pub enum ConnectionError {
     #[cfg(all(
         any(
             feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring",
             feature = "async-std-rustls-runtime-aws-lc-rs",
+            feature = "async-std-rustls-runtime-ring",
         ),
         not(any(feature = "tokio-runtime", feature = "async-std-runtime"))
     ))]
     Tls(rustls::Error),
     #[cfg(any(
         feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring",
         feature = "async-std-rustls-runtime-aws-lc-rs",
+        feature = "async-std-rustls-runtime-ring",
     ))]
     DnsName(rustls::pki_types::InvalidDnsNameError),
     Authentication(AuthenticationError),
-    /// Re-creation returned a different broker-owned producer identity.
-    ProducerIdentityChanged,
     NotFound,
     Canceled,
     Shutdown,
 }
 
 impl ConnectionError {
-    /// Retry interrupted network establishment without retrying authentication or protocol errors.
     pub fn establish_retryable(&self) -> bool {
         match self {
-            ConnectionError::Disconnected => true,
-            ConnectionError::Io(error) => matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::NotConnected
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::Interrupted
-                    | io::ErrorKind::UnexpectedEof
-            ),
+            ConnectionError::Io(e) => {
+                e.kind() == io::ErrorKind::ConnectionRefused || e.kind() == io::ErrorKind::TimedOut
+            }
             ConnectionError::Authentication(AuthenticationError::Retriable(_)) => true,
             _ => false,
         }
@@ -161,7 +150,9 @@ impl From<native_tls::Error> for ConnectionError {
 #[cfg(all(
     any(
         feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring",
         feature = "async-std-rustls-runtime-aws-lc-rs",
+        feature = "async-std-rustls-runtime-ring",
     ),
     not(any(feature = "tokio-runtime", feature = "async-std-runtime"))
 ))]
@@ -174,7 +165,9 @@ impl From<rustls::Error> for ConnectionError {
 
 #[cfg(any(
     feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring",
     feature = "async-std-rustls-runtime-aws-lc-rs",
+    feature = "async-std-rustls-runtime-ring",
 ))]
 impl From<rustls::pki_types::InvalidDnsNameError> for ConnectionError {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -224,13 +217,12 @@ impl fmt::Display for ConnectionError {
             ConnectionError::Tls(e) => write!(f, "Error connecting TLS stream: {e}"),
             #[cfg(any(
                 feature = "tokio-rustls-runtime-aws-lc-rs",
+                feature = "tokio-rustls-runtime-ring",
                 feature = "async-std-rustls-runtime-aws-lc-rs",
+                feature = "async-std-rustls-runtime-ring",
             ))]
             ConnectionError::DnsName(e) => write!(f, "Error resolving hostname: {e}"),
             ConnectionError::Authentication(e) => write!(f, "Authentication error: {e}"),
-            ConnectionError::ProducerIdentityChanged => {
-                write!(f, "broker changed the producer identity during recovery")
-            }
             ConnectionError::UnexpectedResponse(e) => {
                 write!(f, "Unexpected response from pulsar: {e}")
             }
@@ -253,20 +245,12 @@ impl std::error::Error for ConnectionError {
 
 #[derive(Debug)]
 pub enum ConsumerError {
-    /// No retirement proof arrived for the original broker association.
-    UnconfirmedAssociation {
-        consumer_id: u64,
-        connection_id: uuid::Uuid,
-        close_error: Option<ConnectionError>,
-    },
     Connection(ConnectionError),
     MissingPayload(String),
     Io(io::Error),
     ChannelFull,
     Closed,
     BuildError,
-    /// An admitted cleanup task lost its terminal retirement receipt.
-    BuildRetirementLost,
 }
 
 impl From<ConnectionError> for ConsumerError {
@@ -298,17 +282,6 @@ impl fmt::Display for ConsumerError {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            ConsumerError::UnconfirmedAssociation {
-                consumer_id,
-                connection_id,
-                close_error,
-            } => {
-                write!(f, "consumer association remains unconfirmed: consumer {consumer_id}, connection {connection_id}")?;
-                if let Some(error) = close_error {
-                    write!(f, ", close failed: {error}")?;
-                }
-                Ok(())
-            }
             ConsumerError::Connection(e) => write!(f, "Connection error: {e}"),
             ConsumerError::MissingPayload(s) => write!(f, "Missing payload: {s}"),
             ConsumerError::Io(s) => write!(f, "Decompression error: {s}"),
@@ -321,9 +294,6 @@ impl fmt::Display for ConsumerError {
                 "cannot send message to the consumer engine: the channel is closed"
             ),
             ConsumerError::BuildError => write!(f, "Error while building the consumer."),
-            ConsumerError::BuildRetirementLost => {
-                write!(f, "consumer build retirement receipt was lost")
-            }
         }
     }
 }
@@ -332,19 +302,13 @@ impl std::error::Error for ConsumerError {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ConsumerError::Connection(e)
-            | ConsumerError::UnconfirmedAssociation {
-                close_error: Some(e),
-                ..
-            } => Some(e),
+            ConsumerError::Connection(e) => Some(e),
             _ => None,
         }
     }
 }
 
 pub enum ProducerError {
-    /// The original native association has no correlated closure proof.
-    UnconfirmedAssociation(ProducerAssociation),
     Connection(ConnectionError),
     Custom(String),
     Io(io::Error),
@@ -376,7 +340,6 @@ impl fmt::Display for ProducerError {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            ProducerError::UnconfirmedAssociation(origin) => write!(f, "producer association remains unconfirmed: producer {}, connection {}, generation {}",origin.producer_id,origin.connection_id,origin.generation),
             ProducerError::Connection(e) => write!(f, "Connection error: {e}"),
             ProducerError::Io(e) => write!(f, "Compression error: {e}"),
             ProducerError::Custom(s) => write!(f, "Custom error: {s}"),
@@ -413,10 +376,6 @@ impl fmt::Debug for ProducerError {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ProducerError::UnconfirmedAssociation(origin) => f
-                .debug_tuple("UnconfirmedAssociation")
-                .field(origin)
-                .finish(),
             ProducerError::Connection(e) => write!(f, "Connection({e:?})"),
             ProducerError::Custom(msg) => write!(f, "Custom({msg:?})"),
             ProducerError::Io(e) => write!(f, "Connection({e:?})"),
@@ -444,7 +403,6 @@ impl std::error::Error for ProducerError {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ProducerError::UnconfirmedAssociation(_) => None,
             ProducerError::Connection(e) => Some(e),
             ProducerError::Io(e) => Some(e),
             ProducerError::Batch(e) => Some(e.as_ref()),
@@ -594,14 +552,15 @@ impl SharedError {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn is_set(&self) -> bool {
-        self.error_set.load(Ordering::Acquire)
+        self.error_set.load(Ordering::Relaxed)
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn remove(&self) -> Option<ConnectionError> {
         let mut lock = self.error.lock().unwrap();
-        // The diagnostic can be consumed once; the failed transport stays invalid.
-        lock.take()
+        let error = lock.take();
+        self.error_set.store(false, Ordering::Release);
+        error
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]

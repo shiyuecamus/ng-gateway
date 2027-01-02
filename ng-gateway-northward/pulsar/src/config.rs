@@ -8,7 +8,6 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::PluginConfig,
 };
-use pulsar::{ConsumerMessageLimits, RequestLimits};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     fmt::{Debug, Formatter, Result as FmtResult},
@@ -20,6 +19,7 @@ use url::Url;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PulsarPluginConfig {
+    /// Broker endpoint, credentials, trust material and frame limit.
     pub connection: PulsarConnectionConfig,
     /// Uplink mappings (Gateway -> Pulsar), by `NorthwardData` kind.
     #[serde(default)]
@@ -36,18 +36,11 @@ impl PulsarPluginConfig {
     pub(crate) fn validate(&self) -> NorthwardResult<()> {
         self.connection.validate()?;
         self.uplink.producer.validate()?;
-        ConsumerMessageLimits::try_from(&self.downlink)?;
         SubscriptionLimits::try_from(&self.downlink)?;
-        RequestLimits::try_from(&self.connection)?;
         if !(8..=u32::MAX as usize).contains(&self.connection.max_frame_bytes) {
             return Err(NorthwardError::ConfigurationError {
                 message: "Pulsar maximum frame bytes must be between 8 and the protocol ceiling"
                     .into(),
-            });
-        }
-        if self.connection.max_async_tasks == 0 || self.connection.max_blocking_tasks == 0 {
-            return Err(NorthwardError::ConfigurationError {
-                message: "Pulsar native task capacities must be positive".into(),
             });
         }
         let invalid_mapping = |error: MappingError| NorthwardError::ConfigurationError {
@@ -92,6 +85,7 @@ impl PulsarPluginConfig {
 pub struct PulsarConnectionConfig {
     /// `pulsar://host:6650` or `pulsar+ssl://host:6651`
     pub service_url: String,
+    /// Credentials negotiated during the Pulsar handshake.
     #[serde(default)]
     pub auth: PulsarAuthConfig,
     /// Optional local CA PEM bundle added to the native Mozilla trust roots; blank clears it.
@@ -103,24 +97,9 @@ pub struct PulsarConnectionConfig {
     /// Maximum certificates accepted from the additional CA bundle.
     #[serde(default = "PulsarConnectionConfig::default_max_ca_certificates")]
     pub max_ca_certificates: usize,
-    /// Maximum native async tasks per attempt, excluding its one blocking reaper.
-    #[serde(default = "PulsarConnectionConfig::default_max_async_tasks")]
-    pub max_async_tasks: usize,
-    /// Maximum queued plus running blocking tasks (currently native DNS lookup).
-    #[serde(default = "PulsarConnectionConfig::default_max_blocking_tasks")]
-    pub max_blocking_tasks: usize,
-    /// Complete native wire frame ceiling, including its four-byte size prefix.
+    /// Bound a complete frame including its four-byte prefix and the decoded payload.
     #[serde(default = "PulsarConnectionConfig::default_max_frame_bytes")]
     pub max_frame_bytes: usize,
-    /// Outstanding native data correlations, including abandoned receipt observers.
-    #[serde(default = "PulsarConnectionConfig::default_max_data_requests")]
-    pub max_data_requests: usize,
-    /// Independent control requests reserved from data pressure.
-    #[serde(default = "PulsarConnectionConfig::default_max_control_requests")]
-    pub max_control_requests: usize,
-    /// Capacity of each prioritized control and authentication notification queue.
-    #[serde(default = "PulsarConnectionConfig::default_max_control_messages")]
-    pub max_control_messages: usize,
 }
 
 /// An optional text input's empty value means no additional trust source.
@@ -129,20 +108,6 @@ where
     D: Deserializer<'de>,
 {
     Option::<String>::deserialize(deserializer).map(|path| path.filter(|value| !value.is_empty()))
-}
-
-impl TryFrom<&PulsarConnectionConfig> for RequestLimits {
-    type Error = NorthwardError;
-    fn try_from(config: &PulsarConnectionConfig) -> NorthwardResult<Self> {
-        Self::new(
-            config.max_data_requests,
-            config.max_control_requests,
-            config.max_control_messages,
-        )
-        .map_err(|error| NorthwardError::ConfigurationError {
-            message: error.to_string(),
-        })
-    }
 }
 
 impl PulsarConnectionConfig {
@@ -187,27 +152,9 @@ impl PulsarConnectionConfig {
         Ok(())
     }
 
-    fn default_max_data_requests() -> usize {
-        256
-    }
-    fn default_max_control_requests() -> usize {
-        32
-    }
-    fn default_max_control_messages() -> usize {
-        128
-    }
-
     /// Independent protocol ceiling; encoded application payloads retain their own limits.
     pub(crate) fn default_max_frame_bytes() -> usize {
         8 * 1024 * 1024
-    }
-    /// Default native task count supports the bounded physical-producer cache.
-    pub(crate) fn default_max_async_tasks() -> usize {
-        4096
-    }
-    /// DNS work is bounded independently from the native async task registry.
-    pub(crate) fn default_max_blocking_tasks() -> usize {
-        8
     }
 }
 
@@ -396,22 +343,13 @@ pub struct DownlinkConfig {
     /// Enabled by default; only enabled route mappings create subscriptions.
     #[serde(default = "default_enabled_true")]
     pub enabled: bool,
-    /// Whole decoded native payload, including every member of one batch.
-    #[serde(default = "DownlinkConfig::default_decoded_payload_bytes")]
-    pub max_decoded_payload_bytes: usize,
-    /// Maximum declared entries expanded from one native batch.
-    #[serde(default = "DownlinkConfig::default_max_batch_messages")]
-    pub max_batch_messages: usize,
-    /// Maximum Zstd back-reference window, rounded down to a power of two.
-    #[serde(default = "DownlinkConfig::default_zstd_window_bytes")]
-    pub max_zstd_window_bytes: usize,
     /// Maximum frozen physical consumers across all enabled logical routes.
     #[serde(default = "DownlinkConfig::default_max_physical_consumers")]
     pub max_physical_consumers: usize,
     /// UTF-8 bytes in the complete frozen physical subscription topic set.
     #[serde(default = "DownlinkConfig::default_subscription_topic_bytes")]
     pub max_subscription_topic_bytes: usize,
-    /// Existing native raw/event/decoded receive queue and flow window policy.
+    /// Bound the decoded receive queue and broker flow window.
     #[serde(default = "DownlinkConfig::default_receiver_queue_size")]
     pub receiver_queue_size: usize,
     /// Deadline for queueing and durable Core control registration; expiry is unconfirmed.
@@ -420,11 +358,13 @@ pub struct DownlinkConfig {
     /// Delay before requesting redelivery of a rejected message on this ordered loop.
     #[serde(default = "DownlinkConfig::default_nack_redelivery_ms")]
     pub negative_ack_redelivery_delay_ms: u64,
-    /// Downlink mappings (Pulsar -> Gateway), by `NorthwardEvent` kind.
+    /// Route inbound point writes to Core.
     #[serde(default = "default_write_point")]
     pub write_point: EventDownlink,
+    /// Route inbound commands to Core.
     #[serde(default = "default_command_received")]
     pub command_received: EventDownlink,
+    /// Route inbound RPC responses to Core.
     #[serde(default = "default_rpc_response_received")]
     pub rpc_response_received: EventDownlink,
 }
@@ -432,12 +372,15 @@ pub struct DownlinkConfig {
 /// Immutable discovery and queue policy copied from the validated original configuration.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SubscriptionLimits {
+    /// Maximum distinct physical consumers after partition discovery.
     pub(crate) max_consumers: usize,
+    /// Combined UTF-8 length of all physical topic names.
     pub(crate) max_topic_bytes: usize,
+    /// Receive queue capacity and initial flow window per physical consumer.
     pub(crate) receiver_queue_size: u32,
     /// Original queue admission and durable-registration observation bound.
     pub(crate) control_registration_timeout: Duration,
-    /// One rejected native owner is retained until this NACK delay expires.
+    /// Delay before requesting redelivery of a rejected message.
     pub(crate) negative_ack_redelivery_delay: Duration,
 }
 impl TryFrom<&DownlinkConfig> for SubscriptionLimits {
@@ -496,39 +439,12 @@ impl DownlinkConfig {
     fn default_receiver_queue_size() -> usize {
         128
     }
-
-    fn default_decoded_payload_bytes() -> usize {
-        8 * 1024 * 1024
-    }
-    fn default_max_batch_messages() -> usize {
-        4096
-    }
-    fn default_zstd_window_bytes() -> usize {
-        8 * 1024 * 1024
-    }
-}
-
-impl TryFrom<&DownlinkConfig> for ConsumerMessageLimits {
-    type Error = NorthwardError;
-    fn try_from(config: &DownlinkConfig) -> NorthwardResult<Self> {
-        Self::new(
-            config.max_decoded_payload_bytes,
-            config.max_batch_messages,
-            config.max_zstd_window_bytes,
-        )
-        .map_err(|error| NorthwardError::ConfigurationError {
-            message: error.to_string(),
-        })
-    }
 }
 
 impl Default for DownlinkConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_decoded_payload_bytes: Self::default_decoded_payload_bytes(),
-            max_batch_messages: Self::default_max_batch_messages(),
-            max_zstd_window_bytes: Self::default_zstd_window_bytes(),
             max_physical_consumers: Self::default_max_physical_consumers(),
             max_subscription_topic_bytes: Self::default_subscription_topic_bytes(),
             receiver_queue_size: Self::default_receiver_queue_size(),
@@ -694,30 +610,6 @@ mod tests {
         Ok(())
     }
 
-    /// Existing configurations receive task bounds; explicit zero remains invalid.
-    #[test]
-    fn native_work_capacities_deserialize_and_validate_before_connect(
-    ) -> Result<(), Box<dyn StdError>> {
-        let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
-            "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"}
-        }))?;
-        config.validate()?;
-        config.connection.max_async_tasks = 0;
-        assert!(matches!(
-            config.validate(),
-            Err(NorthwardError::ConfigurationError { .. })
-        ));
-        config.connection.max_async_tasks = 1;
-        config.connection.max_blocking_tasks = 0;
-        assert!(matches!(
-            config.validate(),
-            Err(NorthwardError::ConfigurationError { .. })
-        ));
-        config.connection.max_blocking_tasks = 1;
-        config.validate()?;
-        Ok(())
-    }
-
     /// Configured framing is independently validated before actual transport construction.
     #[test]
     fn native_frame_ceiling_defaults_roundtrips_and_validates_before_connect(
@@ -747,81 +639,6 @@ mod tests {
         }
         config.connection.max_frame_bytes = 8;
         config.validate()?;
-        Ok(())
-    }
-
-    /// The numeric consumer policy is validated before a connection and survives persistence.
-    #[test]
-    fn native_downlink_limits_default_roundtrip_and_refuse_invalid_policy(
-    ) -> Result<(), Box<dyn StdError>> {
-        let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
-            "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"}
-        }))?;
-        assert_eq!(config.downlink.max_decoded_payload_bytes, 8 * 1024 * 1024);
-        assert_eq!(config.downlink.max_batch_messages, 4096);
-        assert_eq!(config.downlink.max_zstd_window_bytes, 8 * 1024 * 1024);
-        config.downlink.max_decoded_payload_bytes = 1024;
-        config.downlink.max_batch_messages = 8;
-        config.downlink.max_zstd_window_bytes = 2048;
-        let roundtrip: PulsarPluginConfig = serde_json::from_value(serde_json::to_value(&config)?)?;
-        assert_eq!(roundtrip.downlink.max_decoded_payload_bytes, 1024);
-        assert_eq!(roundtrip.downlink.max_batch_messages, 8);
-        assert_eq!(roundtrip.downlink.max_zstd_window_bytes, 2048);
-        roundtrip.validate()?;
-        config.downlink.max_decoded_payload_bytes = 0;
-        assert!(matches!(
-            config.validate(),
-            Err(NorthwardError::ConfigurationError { .. })
-        ));
-        config.downlink.max_decoded_payload_bytes = 1024;
-        config.downlink.max_batch_messages = 0;
-        assert!(matches!(
-            config.validate(),
-            Err(NorthwardError::ConfigurationError { .. })
-        ));
-        config.downlink.max_batch_messages = 8;
-        config.downlink.max_zstd_window_bytes = 1023;
-        assert!(matches!(
-            config.validate(),
-            Err(NorthwardError::ConfigurationError { .. })
-        ));
-        Ok(())
-    }
-
-    /// Request policy is positive, serialized and validated before network construction.
-    #[test]
-    fn native_request_limits_default_roundtrip_and_validate() -> Result<(), Box<dyn StdError>> {
-        let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
-            "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"}
-        }))?;
-        assert_eq!(config.connection.max_data_requests, 256);
-        assert_eq!(config.connection.max_control_requests, 32);
-        assert_eq!(config.connection.max_control_messages, 128);
-        config.connection.max_data_requests = 1;
-        config.connection.max_control_requests = 2;
-        config.connection.max_control_messages = 3;
-        let roundtrip: PulsarPluginConfig = serde_json::from_value(serde_json::to_value(&config)?)?;
-        assert_eq!(roundtrip.connection.max_data_requests, 1);
-        assert_eq!(roundtrip.connection.max_control_requests, 2);
-        assert_eq!(roundtrip.connection.max_control_messages, 3);
-        roundtrip.validate()?;
-        config.connection.max_data_requests = 0;
-        assert!(matches!(
-            config.validate(),
-            Err(NorthwardError::ConfigurationError { .. })
-        ));
-        config.connection.max_data_requests = 1;
-        config.connection.max_control_requests = 0;
-        assert!(matches!(
-            config.validate(),
-            Err(NorthwardError::ConfigurationError { .. })
-        ));
-        config.connection.max_control_requests = 1;
-        config.connection.max_control_messages = 0;
-        assert!(matches!(
-            config.validate(),
-            Err(NorthwardError::ConfigurationError { .. })
-        ));
         Ok(())
     }
 

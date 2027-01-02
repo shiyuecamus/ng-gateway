@@ -36,24 +36,6 @@ impl SchemaLimits {
         }
         Ok(self)
     }
-    /// Reserve retained public cache data plus one full old/new model replacement peak.
-    /// Wire buffers, operation counters and caller-owned returned values are separate domains.
-    pub fn storage_bytes(self) -> Result<usize> {
-        self.validate()?;
-        self.max_bytes
-            .checked_mul(2)
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    size_of::<std::sync::Mutex<CacheUsage>>()
-                        + size_of::<tokio::sync::Mutex<Option<super::controller::Revision>>>()
-                        + size_of::<std::sync::Mutex<super::qualified::QualifiedMetadata>>()
-                        + 6 * size_of::<usize>(),
-                )
-            })
-            .ok_or_else(|| {
-                EtherNetIpError::Protocol("Schema cache storage capacity overflow".into())
-            })
-    }
 
     pub(super) fn template_model(
         self,

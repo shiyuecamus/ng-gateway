@@ -6,7 +6,6 @@ use ng_gateway_northward_codec::payload::{
     compiled::{CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
     UplinkEventKind,
 };
-use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_sdk::{
     admission::ByteBudget,
     cancellation::Cancellation,
@@ -40,7 +39,6 @@ async fn disabled_routes_complete_as_not_applicable_with_closed_native_queue() -
         config.uplink.telemetry.enabled = !uplink_enabled;
         config.uplink.attributes.enabled = !uplink_enabled;
         let original = ByteBudget::try_new(1024 * 1024)?;
-        let budget = native_budget(&original)?;
         let plan = CompiledUplinkPlan::compile(
             1,
             "owned-disabled-routes",
@@ -78,7 +76,7 @@ async fn disabled_routes_complete_as_not_applicable_with_closed_native_queue() -
             },
             &original,
         )?;
-        let cancellation = Cancellation::scope(None, original)?;
+        let cancellation = Cancellation::scope(None, original.clone())?;
         let (outbound_tx, outbound_rx) = mpsc::channel::<OutboundPublish>(1);
         drop(outbound_rx);
         let handle = PulsarHandle::new(
@@ -88,9 +86,8 @@ async fn disabled_routes_complete_as_not_applicable_with_closed_native_queue() -
             Arc::new(NoMetadataRuntime),
             outbound_tx,
             cancellation,
-            budget.clone(),
         );
-        let before = budget.used_bytes();
+        let before = original.used_bytes();
         let events = [
             NorthwardData::DeviceConnected(DeviceConnectedData {
                 device_id: 1,
@@ -124,7 +121,7 @@ async fn disabled_routes_complete_as_not_applicable_with_closed_native_queue() -
                 matches!(outcome, Ok(ref receipt) if receipt.confirmation == DeliveryConfirmation::NotApplicable),
                 "disabled route did not complete locally: {outcome:?}"
             );
-            assert_eq!(budget.used_bytes(), before);
+            assert_eq!(original.used_bytes(), before);
         }
     }
     Ok(())
@@ -139,7 +136,6 @@ async fn enabled_route_keeps_disconnection_and_cancelled_attempt_errors() -> Tes
     config.uplink.enabled = true;
     config.uplink.device_connected.enabled = true;
     let original = ByteBudget::try_new(1024 * 1024)?;
-    let budget = native_budget(&original)?;
     let plan = CompiledUplinkPlan::compile(
         1,
         "owned-enabled-route",
@@ -187,7 +183,6 @@ async fn enabled_route_keeps_disconnection_and_cancelled_attempt_errors() -> Tes
         Arc::new(NoMetadataRuntime),
         outbound_tx,
         cancellation,
-        budget,
     );
     for cancelled in [false, true] {
         if cancelled {

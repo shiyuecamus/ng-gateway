@@ -114,10 +114,7 @@ pub async fn execute_native_control(
         &target,
         value,
         operation,
-        WriteLimits {
-            value_bytes: 65535,
-            working_bytes: 1024 * 1024,
-        },
+        WriteLimits { value_bytes: 65535 },
     )
     .await?
     .dispatch()

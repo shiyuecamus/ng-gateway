@@ -1,27 +1,18 @@
 //! low level structures used to send and process raw messages
-use std::convert::TryFrom;
+use std::{convert::TryFrom, io::Cursor};
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use nom::{
     bytes::streaming::take,
     combinator::{map_res, verify},
     number::streaming::{be_u16, be_u32},
     IResult,
 };
-use prost::{
-    self,
-    encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType},
-    Message as ImplProtobuf,
-};
+use prost::{self, Message as ImplProtobuf};
 
 use self::proto::*;
 pub use self::proto::{BaseCommand, MessageMetadata as Metadata};
-use crate::{connection::RequestKey, error::ConnectionError, executor::PayloadAdmission};
-
-mod command_capacity;
-mod metadata_backing;
-
-pub(crate) use metadata_backing::{admit_metadata, BackingMeasure};
+use crate::{connection::RequestKey, error::ConnectionError};
 
 const CRC_CASTAGNOLI: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
 
@@ -35,77 +26,6 @@ pub struct Message {
     pub command: BaseCommand,
     /// payload for topic messages
     pub payload: Option<Payload>,
-}
-
-/// Private transport envelope. The decoded message retires before its metadata credit.
-pub(crate) struct InboundFrame {
-    pub(crate) message: Message,
-    pub(crate) metadata_owner: Option<Bytes>,
-    pub(crate) command_owner: Option<Bytes>,
-}
-
-impl From<Message> for InboundFrame {
-    fn from(message: Message) -> Self {
-        Self {
-            message,
-            metadata_owner: None,
-            command_owner: None,
-        }
-    }
-}
-
-impl InboundFrame {
-    pub(crate) fn with_message<R>(
-        mut self,
-        extract: impl FnOnce(Message, &mut Option<Bytes>) -> R,
-    ) -> R {
-        if let Some(payload) = self.message.payload.as_mut() {
-            payload.data_owner =
-                combine_payload_owners(payload.data_owner.take(), self.metadata_owner.take());
-        }
-        let result = extract(self.message, &mut self.command_owner);
-        drop(self.command_owner);
-        result
-    }
-}
-
-/// The consumer keeps metadata separate from the compressed or decoded body.
-pub(crate) struct InboundPayload {
-    pub(crate) payload: Payload,
-    pub(crate) metadata_owner: Option<Bytes>,
-}
-
-impl From<Payload> for InboundPayload {
-    fn from(payload: Payload) -> Self {
-        Self {
-            payload,
-            metadata_owner: None,
-        }
-    }
-}
-
-struct PayloadOwners {
-    data: Bytes,
-    _metadata: Bytes,
-}
-
-impl AsRef<[u8]> for PayloadOwners {
-    fn as_ref(&self) -> &[u8] {
-        self.data.as_ref()
-    }
-}
-
-pub(crate) fn combine_payload_owners(
-    data: Option<Bytes>,
-    metadata: Option<Bytes>,
-) -> Option<Bytes> {
-    match (data, metadata) {
-        (Some(data), Some(metadata)) => Some(Bytes::from_owner(PayloadOwners {
-            data,
-            _metadata: metadata,
-        })),
-        (data, metadata) => data.or(metadata),
-    }
 }
 
 impl Message {
@@ -320,304 +240,162 @@ impl Message {
     }
 }
 
-/// A connection-owned send frame shares the producer's existing data allocation.
-#[derive(Debug)]
-pub(crate) struct OutboundFrame {
-    pub(crate) command: BaseCommand,
-    pub(crate) payload: Option<OutboundPayload>,
-}
-
-impl OutboundFrame {
-    pub(crate) fn frame(&self) -> Frame<'_> {
-        Frame {
-            command: &self.command,
-            payload: self
-                .payload
-                .as_ref()
-                .map(|payload| (&payload.metadata, payload.data.as_ref())),
-        }
-    }
-}
-
-impl From<Message> for OutboundFrame {
-    fn from(message: Message) -> Self {
-        Self {
-            command: message.command,
-            payload: message.payload.map(|payload| {
-                OutboundPayload::new(payload.metadata, payload.data, payload.data_owner)
-            }),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct OutboundPayload {
-    pub(crate) metadata: Metadata,
-    pub(crate) data: Bytes,
-    // Release credit after dropping the backing it admits.
-    metadata_owner: Option<Bytes>,
-}
-
-impl OutboundPayload {
-    pub(crate) fn new(metadata: Metadata, data: Vec<u8>, capacity: Option<Bytes>) -> Self {
-        let data = match capacity {
-            Some(capacity) => Bytes::from_owner(RetainedOutboundData {
-                data,
-                _capacity: capacity,
-            }),
-            None => Bytes::from(data),
-        };
-        Self {
-            metadata,
-            data,
-            metadata_owner: None,
-        }
-    }
-
-    pub(crate) fn with_metadata_owner(mut self, owner: Option<Bytes>) -> Self {
-        self.metadata_owner = owner;
-        self
-    }
-
-    pub(crate) fn apply_schema(
-        &mut self,
-        fallback: Option<&[u8]>,
-        admission: Option<&PayloadAdmission>,
-    ) -> Result<(), ConnectionError> {
-        if let (None, Some(schema)) = (&self.metadata.schema_version, fallback) {
-            let owner = admit_metadata(admission, || Some(schema.len()))?;
-            self.metadata.schema_version = Some(schema.to_vec());
-            self.metadata_owner = combine_payload_owners(self.metadata_owner.take(), owner);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn try_for_send(
-        &self,
-        producer_name: &str,
-        admission: Option<&PayloadAdmission>,
-    ) -> Result<Self, ConnectionError> {
-        let metadata_owner = admit_metadata(admission, || {
-            self.metadata
-                .heap_bytes(BackingMeasure::Cloned)?
-                .checked_add(producer_name.len())
-        })?;
-        let mut metadata = self.metadata.clone();
-        metadata.producer_name = producer_name.to_owned();
-        Ok(Self {
-            metadata,
-            data: self.data.clone(),
-            metadata_owner,
-        })
-    }
-}
-
-struct RetainedOutboundData {
-    data: Vec<u8>,
-    // Drop the payload allocation before releasing its original credit.
-    _capacity: Bytes,
-}
-
-impl AsRef<[u8]> for RetainedOutboundData {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Frame<'a> {
-    command: &'a BaseCommand,
-    payload: Option<(&'a Metadata, &'a [u8])>,
-}
-
-impl Message {
-    fn frame(&self) -> Frame<'_> {
-        Frame {
-            command: &self.command,
-            payload: self
-                .payload
-                .as_ref()
-                .map(|payload| (&payload.metadata, payload.data.as_slice())),
-        }
-    }
-}
-
 /// tokio and async-std codec for Pulsar messages
-pub struct Codec;
+#[derive(Clone, Copy)]
+pub struct Codec(pub(crate) usize);
 
-pub(crate) struct FrameLayout {
-    pub(crate) len: usize,
-    command_len: u32,
-    metadata_len: u32,
-}
-
-impl FrameLayout {
-    pub(crate) fn new(frame: Frame<'_>) -> Result<Self, ConnectionError> {
-        let command = frame.command.encoded_len();
-        let (metadata, payload, header) = frame
-            .payload
-            .map(|(metadata, data)| (metadata.encoded_len(), data.len(), 18))
-            .unwrap_or((0, 0, 8));
-        let len = command
-            .checked_add(metadata)
-            .and_then(|len| len.checked_add(payload))
-            .and_then(|len| len.checked_add(header))
-            .ok_or_else(|| ConnectionError::Encoding("Pulsar frame length overflow".into()))?;
-        if len - 4 > u32::MAX as usize {
-            return Err(ConnectionError::Encoding(
-                "Pulsar frame exceeds its protocol length field".into(),
-            ));
-        }
-        Ok(Self {
-            len,
-            command_len: command as u32,
-            metadata_len: metadata as u32,
-        })
+impl Default for Codec {
+    fn default() -> Self {
+        Self(u32::MAX as usize)
     }
 }
 
 impl Codec {
-    pub(crate) fn encode_frame(
-        frame: Frame<'_>,
-        layout: FrameLayout,
-        dst: &mut BytesMut,
-    ) -> Result<(), ConnectionError> {
-        let start = dst.len();
-        if dst.capacity() - start < layout.len {
-            return Err(ConnectionError::Encoding(
-                "insufficient Pulsar wire buffer capacity".into(),
-            ));
-        }
-        let result = (|| {
-            // totalSize excludes its own four-byte field.
-            dst.put_u32((layout.len - 4) as u32);
-            dst.put_u32(layout.command_len);
-            frame.command.encode(&mut *dst)?;
-            if let Some((metadata, data)) = frame.payload {
-                dst.put_u16(0x0e01);
-                let crc_offset = dst.len();
-                dst.put_u32(0);
-                let metadata_offset = dst.len();
-                dst.put_u32(layout.metadata_len);
-                metadata.encode(&mut *dst)?;
-                dst.put_slice(data);
-                let crc = CRC_CASTAGNOLI.checksum(&dst[metadata_offset..]);
-                dst[crc_offset..metadata_offset].copy_from_slice(&crc.to_be_bytes());
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            dst.truncate(start);
-        }
-        trace!("Encoder writing {} bytes", dst.len() - start);
-        result
+    pub(crate) fn lengths(&self, item: &Message) -> Result<(usize, usize, usize), ConnectionError> {
+        let command = item.command.encoded_len();
+        let (metadata, data, header) = item
+            .payload
+            .as_ref()
+            .map_or((0, 0, 8), |p| (p.metadata.encoded_len(), p.data.len(), 18));
+        let total = command
+            .checked_add(header)
+            .and_then(|n| n.checked_add(metadata))
+            .and_then(|n| n.checked_add(data))
+            .filter(|n| *n <= self.0)
+            .ok_or_else(|| ConnectionError::Encoding("Pulsar frame too large".into()))?;
+        // Pulsar excludes the length prefix from totalSize.
+        Ok((command, metadata, total - 4))
     }
 
-    pub(crate) fn decode_frame(
-        src: &mut BytesMut,
-        admission: Option<&PayloadAdmission>,
-    ) -> Result<Option<InboundFrame>, ConnectionError> {
-        if src.len() < 4 {
-            return Ok(None);
-        }
-        let message_size = (src.as_ref().get_u32() as usize)
+    fn frame_size(&self, body: u32) -> Result<usize, ConnectionError> {
+        (body as usize)
             .checked_add(4)
-            .ok_or_else(|| ConnectionError::Decoding("Pulsar frame length overflow".into()))?;
-        if src.len() < message_size {
-            return Ok(None);
-        }
-        let (body, command_frame) = command_frame(&src[..message_size]).map_err(|error| {
-            ConnectionError::Decoding(format!("Error decoding command frame: {error:?}"))
-        })?;
-        let command_owner = if let Some(admit) = admission {
-            let capacity = command_capacity::capacity(command_frame.command)?;
-            if capacity == 0 {
-                None
-            } else {
-                Some(admit(capacity)?)
-            }
-        } else {
-            None
-        };
-        let command = BaseCommand::decode(command_frame.command)?;
-        let mut metadata_owner = None;
-        let payload = if body.is_empty() {
-            None
-        } else {
-            let (data, frame) = payload_frame(body).map_err(|error| {
-                ConnectionError::Decoding(format!("Error decoding payload frame: {error:?}"))
-            })?;
-            if let Some(admit) = admission {
-                let capacity = payload_metadata_capacity(frame.metadata)?;
-                validate_payload_checksum(body, frame.checksum)?;
-                metadata_owner = Some(admit(capacity)?);
-            }
-            let metadata = Metadata::decode(frame.metadata)?;
-            if admission.is_none() {
-                validate_payload_checksum(body, frame.checksum)?;
-            }
-            let data_owner = admission.map(|admit| admit(data.len())).transpose()?;
-            let mut backing = Vec::new();
-            backing
-                .try_reserve_exact(data.len())
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
-            if backing.capacity() != data.len() {
-                return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory).into());
-            }
-            backing.extend_from_slice(data);
-            Some(Payload {
-                metadata,
-                data: backing,
-                data_owner,
-            })
-        };
-        src.advance(message_size);
-        Ok(Some(InboundFrame {
-            message: Message { command, payload },
-            metadata_owner,
-            command_owner,
-        }))
+            .filter(|n| (8..=self.0).contains(n))
+            .ok_or_else(|| ConnectionError::Decoding("invalid Pulsar frame length".into()))
     }
 }
 
-fn validate_payload_checksum(body: &[u8], checksum: u32) -> Result<(), ConnectionError> {
-    // The CRC covers the original metadata length, metadata and payload bytes.
-    if CRC_CASTAGNOLI.checksum(&body[6..]) != checksum {
-        return Err(ConnectionError::Decoding(
-            "Checksum mismatch, invalid payload".into(),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
 impl tokio_util::codec::Encoder<Message> for Codec {
     type Error = ConnectionError;
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), ConnectionError> {
-        let frame = item.frame();
-        let layout = FrameLayout::new(frame)?;
-        dst.reserve(layout.len);
-        Self::encode_frame(frame, layout, dst)
+        let (command_size, metadata_size, total_size) = self.lengths(&item)?;
+        let mut buf = Vec::with_capacity(total_size + 4);
+
+        // Simple command frame
+        buf.put_u32(total_size as u32);
+        buf.put_u32(command_size as u32);
+        item.command.encode(&mut buf)?;
+
+        // Payload command frame
+        if let Some(payload) = &item.payload {
+            buf.put_u16(0x0e01);
+
+            let crc_offset = buf.len();
+            buf.put_u32(0); // NOTE: Checksum (CRC32c). Overrwritten later to avoid copying.
+
+            let metadata_offset = buf.len();
+            buf.put_u32(metadata_size as u32);
+            payload.metadata.encode(&mut buf)?;
+            buf.put(&payload.data[..]);
+
+            let crc = CRC_CASTAGNOLI.checksum(&buf[metadata_offset..]);
+            let mut crc_buf: &mut [u8] = &mut buf[crc_offset..metadata_offset];
+            crc_buf.put_u32(crc);
+        }
+        if dst.remaining_mut() < buf.len() {
+            dst.reserve(buf.len());
+        }
+        dst.put_slice(&buf);
+        trace!("Encoder sending {} bytes", buf.len());
+        //        println!("Wrote message {:?}", item);
+        Ok(())
     }
 }
 
-#[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
 impl tokio_util::codec::Decoder for Codec {
     type Item = Message;
     type Error = ConnectionError;
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Message>, ConnectionError> {
-        Ok(Self::decode_frame(src, None)?
-            .map(|frame| frame.with_message(|message, _owner| message)))
+        trace!("Decoder received {} bytes", src.len());
+        if src.len() >= 4 {
+            let mut buf = Cursor::new(src);
+            // `messageSize` refers only to _remaining_ message size, so we add 4 to get total frame
+            // size
+            let message_size = self.frame_size(buf.get_u32())?;
+            let src = buf.into_inner();
+            if src.len() >= message_size {
+                let msg = {
+                    let (buf, command_frame) =
+                        command_frame(&src[..message_size]).map_err(|err| {
+                            ConnectionError::Decoding(format!(
+                                "Error decoding command frame: {err:?}"
+                            ))
+                        })?;
+                    let command = BaseCommand::decode(command_frame.command)?;
+
+                    let payload = if !buf.is_empty() {
+                        let (buf, payload_frame) = payload_frame(buf).map_err(|err| {
+                            ConnectionError::Decoding(format!(
+                                "Error decoding payload frame: {err:?}"
+                            ))
+                        })?;
+
+                        let metadata = Metadata::decode(payload_frame.metadata)?;
+
+                        //computing crc from metadata using the CRC_CASTAGNOLI checksum
+                        let mut reconstructed_crc_data = Vec::new();
+                        reconstructed_crc_data.put_u32(payload_frame.metadata_size);
+                        reconstructed_crc_data.extend_from_slice(payload_frame.metadata);
+                        reconstructed_crc_data.extend_from_slice(buf);
+
+                        let computed_crc_32 = CRC_CASTAGNOLI.checksum(&reconstructed_crc_data);
+
+                        let checksum32 = payload_frame.checksum;
+                        if checksum32 == computed_crc_32 {
+                            Some(Payload {
+                                metadata,
+                                data: buf.to_vec(),
+                            })
+                        } else {
+                            return Err(ConnectionError::Decoding(
+                                "Checksum mismatch, invalid payload".to_string(),
+                            ));
+                        }
+                    } else {
+                        None
+                    };
+
+                    Message { command, payload }
+                };
+
+                //TODO advance as we read, rather than this weird post thing
+                src.advance(message_size);
+                //                println!("Read message {:?}", &msg);
+                return Ok(Some(msg));
+            }
+        }
+        Ok(None)
     }
 }
 
 #[cfg(any(
     feature = "async-std-runtime",
     feature = "async-std-rustls-runtime-aws-lc-rs",
+    feature = "async-std-rustls-runtime-ring"
 ))]
 impl asynchronous_codec::Encoder for Codec {
     type Item<'a> = Message;
@@ -625,16 +403,44 @@ impl asynchronous_codec::Encoder for Codec {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), ConnectionError> {
-        let frame = item.frame();
-        let layout = FrameLayout::new(frame)?;
-        dst.reserve(layout.len);
-        Self::encode_frame(frame, layout, dst)
+        let (command_size, metadata_size, total_size) = self.lengths(&item)?;
+        let mut buf = Vec::with_capacity(total_size + 4);
+
+        // Simple command frame
+        buf.put_u32(total_size as u32);
+        buf.put_u32(command_size as u32);
+        item.command.encode(&mut buf)?;
+
+        // Payload command frame
+        if let Some(payload) = &item.payload {
+            buf.put_u16(0x0e01);
+
+            let crc_offset = buf.len();
+            buf.put_u32(0); // NOTE: Checksum (CRC32c). Overrwritten later to avoid copying.
+
+            let metadata_offset = buf.len();
+            buf.put_u32(metadata_size as u32);
+            payload.metadata.encode(&mut buf)?;
+            buf.put(&payload.data[..]);
+
+            let crc = CRC_CASTAGNOLI.checksum(&buf[metadata_offset..]);
+            let mut crc_buf: &mut [u8] = &mut buf[crc_offset..metadata_offset];
+            crc_buf.put_u32(crc);
+        }
+        if dst.remaining_mut() < buf.len() {
+            dst.reserve(buf.len());
+        }
+        dst.put_slice(&buf);
+        trace!("Encoder sending {} bytes", buf.len());
+        //        println!("Wrote message {:?}", item);
+        Ok(())
     }
 }
 
 #[cfg(any(
     feature = "async-std-runtime",
     feature = "async-std-rustls-runtime-aws-lc-rs",
+    feature = "async-std-rustls-runtime-ring"
 ))]
 impl asynchronous_codec::Decoder for Codec {
     type Item = Message;
@@ -642,8 +448,65 @@ impl asynchronous_codec::Decoder for Codec {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Message>, ConnectionError> {
-        Ok(Self::decode_frame(src, None)?
-            .map(|frame| frame.with_message(|message, _owner| message)))
+        trace!("Decoder received {} bytes", src.len());
+        if src.len() >= 4 {
+            let mut buf = Cursor::new(src);
+            // `messageSize` refers only to _remaining_ message size, so we add 4 to get total frame
+            // size
+            let message_size = self.frame_size(buf.get_u32())?;
+            let src = buf.into_inner();
+            if src.len() >= message_size {
+                let msg = {
+                    let (buf, command_frame) =
+                        command_frame(&src[..message_size]).map_err(|err| {
+                            ConnectionError::Decoding(format!(
+                                "Error decoding command frame: {err:?}"
+                            ))
+                        })?;
+                    let command = BaseCommand::decode(command_frame.command)?;
+
+                    let payload = if !buf.is_empty() {
+                        let (buf, payload_frame) = payload_frame(buf).map_err(|err| {
+                            ConnectionError::Decoding(format!(
+                                "Error decoding payload frame: {err:?}"
+                            ))
+                        })?;
+
+                        let metadata = Metadata::decode(payload_frame.metadata)?;
+
+                        //computing crc from metadata using the CRC_CASTAGNOLI checksum
+                        let mut reconstructed_crc_data = Vec::new();
+                        reconstructed_crc_data.put_u32(payload_frame.metadata_size);
+                        reconstructed_crc_data.extend_from_slice(payload_frame.metadata);
+                        reconstructed_crc_data.extend_from_slice(buf);
+
+                        let computed_crc_32 = CRC_CASTAGNOLI.checksum(&reconstructed_crc_data);
+
+                        let checksum32 = payload_frame.checksum;
+                        if checksum32 == computed_crc_32 {
+                            Some(Payload {
+                                metadata,
+                                data: buf.to_vec(),
+                            })
+                        } else {
+                            return Err(ConnectionError::Decoding(
+                                "Checksum mismatch, invalid payload".to_string(),
+                            ));
+                        }
+                    } else {
+                        None
+                    };
+
+                    Message { command, payload }
+                };
+
+                //TODO advance as we read, rather than this weird post thing
+                src.advance(message_size);
+                //                println!("Read message {:?}", &msg);
+                return Ok(Some(msg));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -654,9 +517,6 @@ pub struct Payload {
     pub metadata: Metadata,
     /// raw message data
     pub data: Vec<u8>,
-    /// Opaque original application-data capacity, never encoded into Pulsar metadata.
-    /// Retained with the decoded payload; outgoing producer data uses its own shared backing.
-    pub data_owner: Option<bytes::Bytes>,
 }
 
 struct CommandFrame<'a> {
@@ -688,6 +548,8 @@ struct PayloadFrame<'a> {
     magic_number: u16,
     #[allow(dead_code)]
     checksum: u32,
+    #[allow(dead_code)]
+    metadata_size: u32,
     metadata: &'a [u8],
 }
 
@@ -703,6 +565,7 @@ fn payload_frame<'a>(i: &'a [u8]) -> IResult<&'a [u8], PayloadFrame<'a>> {
         PayloadFrame {
             magic_number,
             checksum,
+            metadata_size,
             metadata,
         },
     ))
@@ -713,124 +576,11 @@ pub(crate) struct BatchedMessage {
     pub payload: Vec<u8>,
 }
 
-fn batch_metadata_frame(input: &[u8]) -> IResult<&[u8], &[u8]> {
-    let (input, length) = be_u32(input)?;
-    take(length)(input)
-}
-
-/// The projected property has no fields or storage. Prost still validates its wire extent.
-#[derive(Clone, PartialEq, prost::Message)]
-struct CountedProperty {}
-
-const _: () = assert!(std::mem::size_of::<CountedProperty>() == 0);
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct BatchMemberProjection {
-    #[prost(message, repeated, tag = "1")]
-    properties: Vec<CountedProperty>,
-    #[prost(int32, required, tag = "3")]
-    payload_size: i32,
-}
-
-fn metadata_vec_growth_peak<T>(count: usize) -> Option<usize> {
-    if count == 0 {
-        return Some(0);
-    }
-    // Pinned Rust grows these element types by doubling, with an initial
-    // minimum of four. Include the old and replacement allocations.
-    count
-        .checked_mul(3)?
-        .max(4)
-        .checked_mul(std::mem::size_of::<T>())
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct EncryptionProjection {
-    #[prost(message, repeated, tag = "3")]
-    properties: Vec<CountedProperty>,
-}
-
-/// Count heap-bearing repeated fields without allocating their protobuf values.
-fn payload_metadata_capacity(mut wire: &[u8]) -> Result<usize, ConnectionError> {
-    let overflow = || std::io::Error::from(std::io::ErrorKind::OutOfMemory);
-    // Scalar strings and byte buffers share the pinned Prost/Rust growth bound.
-    let mut bytes = wire.len().checked_mul(8).ok_or_else(overflow)?;
-    let mut properties = 0;
-    let mut targets = 0;
-    let mut keys = 0;
-    while !wire.is_empty() {
-        let (tag, kind) = decode_key(&mut wire)?;
-        match (tag, kind) {
-            (4, WireType::LengthDelimited) => properties += 1,
-            (7, WireType::LengthDelimited) => targets += 1,
-            (13, WireType::LengthDelimited) => {
-                keys += 1;
-                let size = usize::try_from(decode_varint(&mut wire)?).map_err(|_| {
-                    ConnectionError::Decoding("invalid encryption metadata extent".into())
-                })?;
-                let entry = wire.get(..size).ok_or_else(|| {
-                    ConnectionError::Decoding("invalid encryption metadata extent".into())
-                })?;
-                wire = &wire[size..];
-                let projected = EncryptionProjection::decode(entry)?;
-                bytes = bytes
-                    .checked_add(
-                        metadata_vec_growth_peak::<KeyValue>(projected.properties.len())
-                            .ok_or_else(overflow)?,
-                    )
-                    .ok_or_else(overflow)?;
-                continue;
-            }
-            _ => {}
-        }
-        skip_field(kind, tag, &mut wire, DecodeContext::default())?;
-    }
-    for capacity in [
-        metadata_vec_growth_peak::<KeyValue>(properties),
-        metadata_vec_growth_peak::<String>(targets),
-        metadata_vec_growth_peak::<EncryptionKeys>(keys),
-    ] {
-        bytes = bytes
-            .checked_add(capacity.ok_or_else(overflow)?)
-            .ok_or_else(overflow)?;
-    }
-    Ok(bytes)
-}
-
-/// Bound member metadata decoding before the full Prost messages or parser vector allocate.
-pub(crate) fn batch_metadata_capacity(
-    count: u32,
-    mut body: &[u8],
-) -> Result<usize, ConnectionError> {
-    let overflow = || std::io::Error::from(std::io::ErrorKind::OutOfMemory);
-    let mut bytes =
-        metadata_vec_growth_peak::<BatchedMessage>(count as usize).ok_or_else(overflow)?;
-    for _ in 0..count {
-        let (input, wire) = batch_metadata_frame(body)
-            .map_err(|_| ConnectionError::Decoding("invalid batch metadata extent".into()))?;
-        let member = BatchMemberProjection::decode(wire)?;
-        let size = usize::try_from(member.payload_size)
-            .map_err(|_| ConnectionError::Decoding("invalid batch member payload size".into()))?;
-        body = input.get(size..).ok_or_else(|| {
-            ConnectionError::Decoding("invalid batch member payload extent".into())
-        })?;
-        // The span excludes application data. The factor covers the pinned
-        // string/byte vector growth, temporary byte copy, and minimum capacity.
-        let scalar_backing = wire.len().checked_mul(8).ok_or_else(overflow)?;
-        let property_backing =
-            metadata_vec_growth_peak::<KeyValue>(member.properties.len()).ok_or_else(overflow)?;
-        bytes = bytes
-            .checked_add(scalar_backing)
-            .and_then(|bytes| bytes.checked_add(property_backing))
-            .ok_or_else(overflow)?;
-    }
-    Ok(bytes)
-}
-
 #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
 fn batched_message(i: &[u8]) -> IResult<&[u8], BatchedMessage> {
+    let (i, metadata_size) = be_u32(i)?;
     let (i, metadata) = verify(
-        map_res(batch_metadata_frame, SingleMessageMetadata::decode),
+        map_res(take(metadata_size), SingleMessageMetadata::decode),
         // payload_size is defined as i32 in protobuf
         |metadata| metadata.payload_size >= 0,
     )(i)?;
@@ -952,7 +702,7 @@ mod tests {
             115, 45, 118, 54, 46, 48, 46, 48, 32, 12, 42, 4, 110, 111, 110, 101,
         ];
 
-        let message = Codec.decode(&mut input.into()).unwrap().unwrap();
+        let message = Codec::default().decode(&mut input.into()).unwrap().unwrap();
 
         {
             let connect = message.command.connect.as_ref().unwrap();
@@ -962,7 +712,7 @@ mod tests {
         }
 
         let mut output = BytesMut::with_capacity(38);
-        Codec.encode(message, &mut output).unwrap();
+        Codec::default().encode(message, &mut output).unwrap();
         assert_eq!(&output, input);
     }
 
@@ -976,7 +726,7 @@ mod tests {
             0x2D, 0x70, 0x75, 0x6C, 0x73, 0x61, 0x72, 0x2D, 0x38,
         ];
 
-        let message = Codec.decode(&mut input.into()).unwrap().unwrap();
+        let message = Codec::default().decode(&mut input.into()).unwrap().unwrap();
         {
             let send = message.command.send.as_ref().unwrap();
             assert_eq!(send.producer_id, 0);
@@ -991,7 +741,7 @@ mod tests {
         }
 
         let mut output = BytesMut::with_capacity(65);
-        Codec.encode(message, &mut output).unwrap();
+        Codec::default().encode(message, &mut output).unwrap();
         assert_eq!(&output, input);
     }
 }

@@ -1,4 +1,4 @@
-//! Trust-input limits, rejection and original-domain ownership.
+//! Additional CA file limits, certificate validation and cancellation.
 
 use super::*;
 use std::{
@@ -28,18 +28,8 @@ impl Material {
         fs::write(&path, bytes)?;
         Ok(Self(path))
     }
-    fn read(&self, original: &ByteBudget, count: usize) -> NorthwardResult<TlsCaMaterial> {
-        TlsCaMaterial::read(
-            self.0
-                .to_str()
-                .ok_or_else(|| NorthwardError::ConfigurationError {
-                    message: "fixture path is not UTF-8".into(),
-                })?,
-            65536,
-            count,
-            original,
-            &CancellationToken::new(),
-        )
+    fn read(&self, count: usize) -> NorthwardResult<Vec<u8>> {
+        read_ca(&self.0, 65536, count, &CancellationToken::new())
     }
 }
 impl Drop for Material {
@@ -51,30 +41,21 @@ impl Drop for Material {
     }
 }
 
-/// A live material owner retains its actual input charge; the last owner releases it.
+/// The native client receives the complete validated certificate bundle.
 #[test]
-fn valid_ca_input_is_admitted_and_released_in_the_original_domain() -> TestResult {
+fn valid_ca_input_preserves_pem_bytes() -> TestResult {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let pem = certificate.cert.pem();
     let material = Material::new(pem.as_bytes())?;
-    let original = ByteBudget::try_new(65536)?;
-    let idle = original.used_bytes();
-    let prepared = material.read(&original, 1)?;
-    assert_eq!(prepared.pem, pem.as_bytes());
-    assert!(prepared.receiving.is_admitted_by(&original));
-    assert_eq!(original.used_bytes(), idle + pem.len());
-    drop(prepared);
-    assert_eq!(original.used_bytes(), idle);
+    assert_eq!(material.read(1)?, pem.as_bytes());
     Ok(())
 }
 
-/// Count, syntax, certificate type and file size failures cannot leave admission behind.
+/// Count, syntax, certificate type and file size are enforced together.
 #[test]
-fn invalid_or_excess_material_releases_its_input_and_never_becomes_trust() -> TestResult {
+fn invalid_or_excess_material_never_becomes_trust() -> TestResult {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let pem = certificate.cert.pem();
-    let original = ByteBudget::try_new(65536)?;
-    let idle = original.used_bytes();
     for bytes in [
         Vec::new(),
         b"not a certificate".to_vec(),
@@ -89,10 +70,9 @@ fn invalid_or_excess_material_releases_its_input_and_never_becomes_trust() -> Te
     ] {
         let material = Material::new(&bytes)?;
         assert!(matches!(
-            material.read(&original, 1),
+            material.read(1),
             Err(NorthwardError::ConfigurationError { .. })
         ));
-        assert_eq!(original.used_bytes(), idle);
     }
     Ok(())
 }
@@ -102,11 +82,8 @@ fn invalid_or_excess_material_releases_its_input_and_never_becomes_trust() -> Te
 fn ca_documents_must_consume_the_complete_file() -> TestResult {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let pem = certificate.cert.pem();
-    let original = ByteBudget::try_new(65536)?;
-    let idle = original.used_bytes();
     let surrounded = Material::new(format!(" \n{pem}\t\r\n").as_bytes())?;
-    drop(surrounded.read(&original, 2)?);
-    assert_eq!(original.used_bytes(), idle);
+    drop(surrounded.read(2)?);
     for input in [
         format!("preamble\n{pem}"),
         format!("{pem}\ntrailer"),
@@ -114,31 +91,26 @@ fn ca_documents_must_consume_the_complete_file() -> TestResult {
     ] {
         let material = Material::new(input.as_bytes())?;
         assert!(matches!(
-            material.read(&original, 2),
+            material.read(2),
             Err(NorthwardError::ConfigurationError { .. })
         ));
-        assert_eq!(original.used_bytes(), idle);
     }
     Ok(())
 }
 
-/// Capacity refusal is recoverable after the original competing owner releases its charge.
+/// The cap counts the whole PEM file, including surrounding whitespace.
 #[test]
-fn ca_input_refusal_then_release_recovers_without_a_replacement_budget() -> TestResult {
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-    let material = Material::new(certificate.cert.pem().as_bytes())?;
-    let original = ByteBudget::try_new(65536)?;
-    let idle = original.used_bytes();
-    let held = original
-        .reserve(original.limit() - idle)
-        .ok_or("fixture admission")?;
+fn ca_file_size_is_checked_at_the_configured_boundary() -> TestResult {
+    let pem = rcgen::generate_simple_self_signed(vec!["localhost".into()])?
+        .cert
+        .pem();
+    let material = Material::new(pem.as_bytes())?;
+    let cancel = CancellationToken::new();
     assert!(matches!(
-        material.read(&original, 1),
-        Err(NorthwardError::MemoryAdmission { .. })
+        read_ca(&material.0, pem.len() - 1, 1, &cancel),
+        Err(NorthwardError::ConfigurationError { .. })
     ));
-    drop(held);
-    drop(material.read(&original, 1)?);
-    assert_eq!(original.used_bytes(), idle);
+    assert_eq!(read_ca(&material.0, pem.len(), 1, &cancel)?, pem.as_bytes());
     Ok(())
 }
 
@@ -146,13 +118,11 @@ fn ca_input_refusal_then_release_recovers_without_a_replacement_budget() -> Test
 #[test]
 fn cancelled_or_non_regular_ca_source_is_rejected() -> TestResult {
     let material = Material::new(b"unread material")?;
-    let original = ByteBudget::try_new(65536)?;
-    let idle = original.used_bytes();
     let cancel = CancellationToken::new();
     cancel.cancel();
     let path = material.0.to_str().ok_or("fixture UTF-8")?;
     assert!(matches!(
-        TlsCaMaterial::read(path, 65536, 1, &original, &cancel),
+        read_ca(path, 65536, 1, &cancel),
         Err(NorthwardError::NotConnected)
     ));
     let directory = material
@@ -162,9 +132,8 @@ fn cancelled_or_non_regular_ca_source_is_rejected() -> TestResult {
         .to_str()
         .ok_or("fixture UTF-8")?;
     assert!(matches!(
-        TlsCaMaterial::read(directory, 65536, 1, &original, &CancellationToken::new()),
+        read_ca(directory, 65536, 1, &CancellationToken::new()),
         Err(NorthwardError::ConfigurationError { .. })
     ));
-    assert_eq!(original.used_bytes(), idle);
     Ok(())
 }

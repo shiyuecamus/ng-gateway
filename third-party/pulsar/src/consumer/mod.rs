@@ -1,6 +1,5 @@
 //! Topic subscriptions
 
-mod association;
 mod batched_message_iterator;
 pub mod builder;
 pub mod config;
@@ -15,10 +14,10 @@ pub mod topic;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 
-pub use association::ExactConsumerBuild;
 pub use builder::ConsumerBuilder;
 use chrono::{DateTime, Utc};
 pub use data::{DeadLetterPolicy, EngineMessage};
@@ -30,8 +29,6 @@ use futures::{
 pub use initial_position::InitialPosition;
 pub use message::Message;
 use multi::MultiTopicConsumer;
-mod message_limits;
-pub use message_limits::ConsumerMessageLimits;
 pub use options::ConsumerOptions;
 pub use topic::TopicConsumer;
 use url::Url;
@@ -87,35 +84,7 @@ pub struct Consumer<T: DeserializeMessage, Exe: Executor> {
     inner: InnerConsumer<T, Exe>,
 }
 
-/// A complete physical entry is either committed or still broker-owned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryDecision {
-    /// Require the broker's positive receipt.
-    Confirm,
-    /// Request complete redelivery without releasing the cursor.
-    Redeliver,
-}
-
 impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
-    /// Settle a complete entry from an exact subscription. The caller must
-    /// account for every member before passing the terminal member.
-    pub async fn settle_entry(
-        &mut self,
-        member: &Message<T>,
-        decision: EntryDecision,
-    ) -> Result<(), Error> {
-        let consumer = match &mut self.inner {
-            InnerConsumer::Single(single) => single,
-            InnerConsumer::Multi(multi) => multi
-                .consumers
-                .get_mut(&member.topic)
-                .ok_or(ConsumerError::Closed)?
-                .as_mut()
-                .get_mut(),
-        };
-        consumer.settle_entry(member, decision).await
-    }
-
     /// creates a [ConsumerBuilder] from a client instance
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn builder(pulsar: &Pulsar<Exe>) -> ConsumerBuilder<Exe> {
@@ -138,6 +107,30 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
             InnerConsumer::Single(c) => Ok(vec![c.get_stats().await?]),
             InnerConsumer::Multi(c) => c.get_stats().await,
         }
+    }
+
+    /// Acknowledge the entire ledger entry and wait for a matching broker response.
+    /// For batches call this only after successfully processing every member.
+    pub async fn ack_with_response(&mut self, msg: &Message<T>) -> Result<(), Error> {
+        let consumer = match &mut self.inner {
+            InnerConsumer::Single(c) if c.topic == msg.topic => Some(c),
+            InnerConsumer::Single(_) => None,
+            InnerConsumer::Multi(c) => c
+                .consumers
+                .get_mut(&msg.topic)
+                .map(|c| c.as_mut().get_mut()),
+        }
+        .ok_or_else(|| Error::Custom("ACK topic is not subscribed".into()))?;
+        let mut entry = msg.message_id().clone();
+        entry.batch_index = None;
+        entry.batch_size = None;
+        entry.ack_set.clear();
+        let connection = Arc::clone(&*consumer.current.lock().await);
+        connection
+            .sender()
+            .ack_with_response(consumer.consumer_id, entry)
+            .await
+            .map_err(Error::from)
     }
 
     /// acknowledges a single message
@@ -225,50 +218,26 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
             InnerConsumer::Single(c) => {
                 c.seek(message_id, timestamp).await?;
                 let topic = c.topic().to_string();
-                let addr = client.lookup_topic_route(&topic).await?;
+                let addr = client.lookup_topic(&topic).await?;
                 let config = c.config().clone();
-                let resolution = c.resolution();
-                if matches!(resolution, builder::TopicResolution::Exact) {
-                    c.close().await?;
-                }
-                let mut consumer =
-                    TopicConsumer::new(client, topic, addr, config, resolution, None).await?;
-                consumer.finish_build();
-                InnerConsumer::Single(consumer)
+                InnerConsumer::Single(TopicConsumer::new(client, topic, addr, config).await?)
             }
             InnerConsumer::Multi(c) => {
                 c.seek(consumer_ids, message_id, timestamp).await?;
                 let topics = c.topics();
                 let config = c.config().clone();
-                let resolution = c.topic_resolution;
-                if matches!(resolution, builder::TopicResolution::Exact) {
-                    c.close().await?;
-                }
 
                 //currently, pulsar only supports seek for non partitioned topics
-                let addrs = try_join_all(
-                    topics
-                        .into_iter()
-                        .map(|topic| client.lookup_topic_route(topic)),
-                )
-                .await?;
+                let addrs =
+                    try_join_all(topics.into_iter().map(|topic| client.lookup_topic(topic)))
+                        .await?;
 
                 let topic_addr_pair = c.topics.iter().cloned().zip(addrs.iter().cloned());
 
-                let mut consumers = try_join_all(topic_addr_pair.map(|(topic, addr)| {
-                    TopicConsumer::new(
-                        client.clone(),
-                        topic,
-                        addr,
-                        config.clone(),
-                        resolution,
-                        None,
-                    )
+                let consumers = try_join_all(topic_addr_pair.map(|(topic, addr)| {
+                    TopicConsumer::new(client.clone(), topic, addr, config.clone())
                 }))
                 .await?;
-                for consumer in &mut consumers {
-                    consumer.finish_build();
-                }
 
                 let consumers: BTreeMap<_, _> = consumers
                     .into_iter()
@@ -284,13 +253,12 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
                 InnerConsumer::Multi(MultiTopicConsumer {
                     namespace,
                     topic_regex,
-                    topic_resolution: c.topic_resolution,
                     pulsar: client,
                     consumers,
                     topics,
                     existing_topics,
                     new_consumers: None,
-                    refresh,
+                    refresh: c.refresh.as_ref().map(|_| refresh as _),
                     config,
                     disc_last_message_received: None,
                     disc_messages_received: 0,
@@ -494,11 +462,19 @@ mod tests {
     };
     use log::LevelFilter;
     use regex::Regex;
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     use tokio::time::timeout;
 
     use super::*;
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     use crate::executor::TokioExecutor;
     use crate::{
         consumer::initial_position::InitialPosition, producer, proto, tests::TEST_LOGGER,
@@ -558,7 +534,11 @@ mod tests {
         tag: "multi_consumer",
     };
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn multi_consumer() {
         let _result = log::set_logger(&MULTI_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -733,7 +713,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn consumer_zero_receiver_queue_size() {
         let _result = log::set_logger(&TEST_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -763,7 +747,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn consumer_dropped_with_lingering_acks() {
         use rand::{distributions::Alphanumeric, Rng};
         let _result = log::set_logger(&TEST_LOGGER);
@@ -873,7 +861,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn dead_letter_queue() {
         let _result = log::set_logger(&TEST_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -1007,7 +999,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn dead_letter_queue_batched() {
         use crate::ProducerOptions;
 
@@ -1179,7 +1175,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn dead_letter_queue_preserves_key_bytes_flag() {
         use base64::Engine;
 
@@ -1266,7 +1266,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn failover() {
         let _result = log::set_logger(&MULTI_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -1326,7 +1330,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn seek_single_consumer() {
         let _result = log::set_logger(&MULTI_LOGGER);
         log::set_max_level(LevelFilter::Debug);
@@ -1436,7 +1444,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn schema_test() {
         #[derive(Serialize, Deserialize)]
         struct TestData {
@@ -1657,7 +1669,11 @@ mod tests {
     // ── schema_version tests ────────────────────────────────────────
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn schema_version_set_on_produced_messages() {
         init_logger();
         let topic = format!("schema_version_test_{}", rand::random::<u16>());
@@ -1711,7 +1727,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn schema_version_set_on_batched_messages() {
         init_logger();
         let topic = format!("schema_version_batch_test_{}", rand::random::<u16>());
@@ -1780,7 +1800,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn user_provided_schema_version_not_overwritten() {
         // A custom SerializeMessage impl that explicitly sets schema_version
         // on the outgoing message. The producer should preserve this value
@@ -1859,7 +1883,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn schemaless_producer_has_no_schema_version() {
         init_logger();
         let topic = format!("schemaless_sv_test_{}", rand::random::<u16>());

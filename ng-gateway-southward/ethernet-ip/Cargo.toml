@@ -12,9 +12,6 @@ crate-type = ["cdylib", "rlib"]
 ng-gateway-models.workspace = true
 rust-ethernet-ip = { version = "1.2.1" }
 rust-ethernet-ip-protocol = { version = "1.2.1" }
-rust-ethernet-ip-tag-path = { version = "1.2.1" }
-rust-ethernet-ip-types = { version = "1.2.1" }
-rust-ethernet-ip-udt = { version = "1.2.1" }
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 tracing = { version = "0.1.44" }
 async-trait = { version = "0.1.92" }

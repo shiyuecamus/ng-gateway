@@ -218,9 +218,10 @@ mod tests {
             point.data_type = wire;
             point.target = TagTarget::try_from((serde_json::json!({"tagName":"Counter"}), wire))?;
             let budget = {
-                let root = ByteBudget::control_bytes().expect("test root layout");
-                ByteBudget::try_new(root.checked_add(2 * 1024 * 1024).expect("test quota total"))
-                    .expect("test budget admission")
+                let total = ByteBudget::control_bytes()?
+                    .checked_add(2 * 1024 * 1024)
+                    .ok_or_else(|| anyhow::anyhow!("test budget overflow"))?;
+                ByteBudget::try_new(total)?
             };
             fixture.handle.staging = budget.clone();
             let device: Arc<dyn RuntimeDevice> =

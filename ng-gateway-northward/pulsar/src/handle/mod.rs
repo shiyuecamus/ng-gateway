@@ -5,15 +5,11 @@
 //! to the session publisher task via a bounded queue, and all routing templates and
 //! jq mappings are compiled at activation in [`CompiledUplinkPlan`].
 
-use super::payload::EncodedPayload;
 use async_trait::async_trait;
-use bytes::Bytes;
-use mpsc::{error::TrySendError, Sender};
 use ng_gateway_northward_codec::{
     mapping::control::MappingControl,
-    payload::{compiled::CompiledUplinkPlan, RenderContext},
+    payload::{compiled::CompiledUplinkPlan, PayloadBuffer, RenderContext},
 };
-use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     cancellation::Cancellation,
     delivery::{
@@ -23,41 +19,20 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle},
 };
-use producer::Message;
-use pulsar::{producer, Error as PulsarError, SerializeMessage};
-use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Instant};
-use tokio::sync::mpsc;
-
-/// Internal outbound message representation (produced on hot path).
-#[derive(Debug)]
-pub(crate) struct OutboundMessage {
-    pub(crate) payload: Vec<u8>,
-    pub(crate) partition_key: Option<String>,
-    pub(crate) properties: HashMap<String, String>,
-    pub(crate) event_time: Option<u64>,
-    /// Original encoded-source capacity is declared after the actual data fields.
-    pub(crate) data_owner: Option<Bytes>,
-}
-
-impl SerializeMessage for OutboundMessage {
-    fn serialize_message(input: Self) -> Result<Message, PulsarError> {
-        Ok(Message {
-            payload: input.payload,
-            data_owner: input.data_owner,
-            properties: input.properties,
-            partition_key: input.partition_key,
-            event_time: input.event_time,
-            ..Default::default()
-        })
-    }
-}
+use pulsar::producer::Message;
+use std::{borrow::Cow, sync::Arc, time::Instant};
+use tokio::sync::mpsc::{error::TrySendError, Sender};
 
 /// Internal outbound publish request (topic + message).
 #[derive(Debug)]
 pub(crate) struct OutboundPublish {
+    /// Logical topic selected by the compiled uplink route.
     pub(crate) topic: String,
-    pub(crate) msg: OutboundMessage,
+    /// Uncompressed message moved into the native producer.
+    pub(crate) msg: Message,
+    /// Complete once the broker has returned the position of this message.
     pub(crate) completion: DeliveryCompletion,
+    /// Absolute deadline shared by queueing, publishing and receipt handling.
     pub(crate) deadline: Instant,
 }
 
@@ -71,8 +46,6 @@ pub struct PulsarHandle {
     outbound_tx: Sender<OutboundPublish>,
     /// Original attempt authority; no replacement token is minted.
     cancellation: Cancellation,
-    /// Original init authority for actual encoded data capacity.
-    allocation_budget: ByteBudget,
 }
 
 impl PulsarHandle {
@@ -84,7 +57,6 @@ impl PulsarHandle {
         runtime: Arc<dyn NorthwardRuntimeApi>,
         outbound_tx: Sender<OutboundPublish>,
         cancellation: Cancellation,
-        allocation_budget: ByteBudget,
     ) -> Self {
         Self {
             uplink,
@@ -94,7 +66,6 @@ impl PulsarHandle {
             runtime,
             outbound_tx,
             cancellation,
-            allocation_budget,
         }
     }
 }
@@ -166,17 +137,16 @@ impl NorthwardHandle for PulsarHandle {
         let property_bytes = properties.iter().fold(0usize, |size, (key, value)| {
             size.saturating_add(key.len()).saturating_add(value.len())
         });
-        let mut payload = EncodedPayload::new(
-            &self.allocation_budget,
+        let mut payload = PayloadBuffer::new(
             max_payload_bytes
                 .saturating_sub(routing_bytes)
                 .saturating_sub(property_bytes),
-        )?;
+        );
         route
             .payload
             .encode(&ctx, view, self.runtime.as_ref(), &mut payload)
             .map_err(NorthwardError::from)?;
-        let (payload, data_owner): (Vec<u8>, Bytes) = payload.into();
+        let payload = Vec::from(payload);
 
         let ts = ctx.ts.timestamp_millis() as u64;
         if let Some(observer) = &completion.observer {
@@ -193,12 +163,12 @@ impl NorthwardHandle for PulsarHandle {
                 properties: Cow::Borrowed(&properties),
             });
         }
-        let msg = OutboundMessage {
+        let msg = Message {
             payload,
             partition_key: key,
             properties,
             event_time: Some(ts),
-            data_owner: Some(data_owner),
+            ..Default::default()
         };
 
         if self.cancellation.is_cancelled() || self.outbound_tx.is_closed() {

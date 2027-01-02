@@ -105,7 +105,11 @@ impl From<NativeFailure> for DeliveryError {
                 failure.0
             ));
         }
-        if matches!(failure.connection(), Some(ConnectionError::Encoding(_))) {
+        // Pulsar reports local compression failures as ProducerError::Io.
+        // Transport I/O always arrives through ConnectionError::Io.
+        if matches!(failure.connection(), Some(ConnectionError::Encoding(_)))
+            || matches!(failure.original(), Error::Producer(ProducerError::Io(_)))
+        {
             return Self::PayloadRejected(failure.0.to_string());
         }
         Self::Transient(failure.0.to_string())

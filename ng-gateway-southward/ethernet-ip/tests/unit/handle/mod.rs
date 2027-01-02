@@ -49,10 +49,10 @@ use rust_ethernet_ip::{
         operation::Operation,
         schema::SchemaLimits,
         selection::{AddressKind, TagSelection},
-        ConnectionPolicy as ClientConnectionPolicy, MessagingMode,
+        ConnectionPolicy as ClientConnectionPolicy, MessagingMode, ReadTarget,
     },
     error::EtherNetIpError,
-    EipClient, PlcValue, Result as RustEthernetIpResult, RoutePath, TagPath,
+    BatchError, EipClient, PlcValue, Result as RustEthernetIpResult, RoutePath, TagPath,
 };
 use serde::Deserialize;
 use std::{
@@ -1594,6 +1594,33 @@ async fn device_metadata_is_charged_before_plan_allocation_or_native_io() -> Any
 }
 
 #[tokio::test]
+async fn control_binding_rejects_work_beyond_the_channel_limit() -> AnyhowResult<()> {
+    let (client, _peer) = connected(MessagingMode::UnconnectedSend).await?;
+    let mut fixture = ManagedFixture::new(client)?;
+    let value = NGValue::Int32(17);
+    let request = || ControlBindingRequest::Point {
+        device: fixture.device.as_ref(),
+        point: fixture.point.as_ref(),
+        value: &value,
+    };
+    let authority = control_context::authority_id();
+    fixture
+        .handle
+        .resolve_control_binding(authority, request())?;
+    let config = &mut Arc::get_mut(&mut fixture.handle.inner)
+        .ok_or_else(|| anyhow::anyhow!("shared fixture channel"))?
+        .config;
+    config.max_variable_bytes = 4096;
+    config.max_response_bytes = 4096;
+    config.max_pending_bytes = 4096;
+    assert!(matches!(
+        fixture.handle.resolve_control_binding(authority, request()),
+        Err(DriverError::ResourceExhausted { resource }) if resource == "CIP control working capacity"
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn packed_boolean_32_uses_second_dword_and_rejects_a_different_storage_type(
 ) -> AnyhowResult<()> {
     for code in [0xD3, 0xC8] {
@@ -1848,6 +1875,137 @@ async fn numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_targe
     assert_eq!(values[0].point_id, 2);
     assert_eq!(values[0].value, Some(NGValue::String(Arc::from("tag"))));
     assert!(fixture.pool.clients[0].client.lock().await.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_status_capacity_is_checked_before_any_read() -> AnyhowResult<()> {
+    let (client, peer) = connected(MessagingMode::DirectCip).await?;
+    let mut fixture = ManagedFixture::new(client)?;
+    let config = &mut Arc::get_mut(&mut fixture.handle.inner)
+        .ok_or_else(|| anyhow::anyhow!("shared fixture channel"))?
+        .config;
+    config.batch_size = 32;
+    config.max_response_bytes = 4096;
+    config.max_variable_bytes = 64;
+    // One original and one subsequent failure status can exceed this together.
+    config.max_pending_bytes = 28 * 1024;
+    let mut points: Vec<Arc<dyn RuntimePoint>> = Vec::new();
+    for id in 1..=32 {
+        let mut point = fixture.point.as_ref().clone();
+        point.id = id;
+        point.key = format!("Counter{id}");
+        point.target =
+            TagTarget::try_from((serde_json::json!({"tagName": point.key}), DataType::Int32))?;
+        points.push(Arc::new(point));
+    }
+    let items = [(
+        Arc::clone(&fixture.device) as Arc<dyn RuntimeDevice>,
+        Arc::<[Arc<dyn RuntimePoint>]>::from(points),
+    )];
+    let context = CollectionContext::new(
+        CollectionIdentity {
+            generation: IngressGeneration {
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
+            },
+            attempt: 1,
+        },
+        CollectionPlan::from_items(&items, staging())?,
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    )?;
+    assert!(matches!(
+        collect_compiled(&fixture.handle, &items, context).await,
+        Err(DriverError::ResourceExhausted { resource }) if resource == "CIP physical native work"
+    ));
+    assert_eq!(
+        peer.try_read(&mut [0]).err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    fixture.pool.check()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn typed_read_preserves_both_status_vectors_after_fragment_refusal() -> AnyhowResult<()> {
+    let (client, mut peer) = connected(MessagingMode::DirectCip).await?;
+    let target = async {
+        let first = data_request(&mut peer).await?;
+        assert_eq!(first[40], 0x4C);
+        let mut partial = vec![0xCC, 0, 6, 255];
+        partial.resize(4 + 510, 0x11);
+        partial.extend_from_slice(&[0xC4, 0, 1, 2]);
+        reply(&mut peer, &first, Some(&partial)).await?;
+        let fragment = data_request(&mut peer).await?;
+        assert_eq!(fragment[40], 0x52);
+        let mut refused = vec![0xD2, 0, 5, 255];
+        refused.resize(4 + 510, 0x22);
+        reply(&mut peer, &fragment, Some(&refused)).await?;
+        Ok::<_, AnyhowError>(())
+    };
+    let read = read_physical(client, &["Counter"], &[0xC4], native::setup_operation()?);
+    let (read, served) =
+        time::timeout(Duration::from_secs(3), async { tokio::join!(read, target) }).await?;
+    served?;
+    let (_, observations) = read?;
+    let observation = &observations[0];
+    assert!(matches!(
+        observation.value,
+        Err(BatchError::CipError { status: 5, .. })
+    ));
+    assert_eq!(
+        observation
+            .response
+            .as_ref()
+            .map(|r| r.additional_status.as_slice()),
+        Some([0x1111; 255].as_slice())
+    );
+    assert_eq!(
+        observation
+            .failure_response
+            .as_ref()
+            .map(|r| r.additional_status.as_slice()),
+        Some([0x2222; 255].as_slice())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn opaque_udt_keeps_one_binary_projection_when_text_is_requested() -> AnyhowResult<()> {
+    let (mut client, mut peer) = connected(MessagingMode::DirectCip).await?;
+    client.set_operation(native::setup_operation()?)?;
+    let targets = [ReadTarget {
+        tag_name: "Opaque",
+        accepted_types: &[0xA0, 0xD0],
+        value_bytes: 4096,
+        binary: true,
+        text: true,
+    }];
+    let serve = async {
+        let request = data_request(&mut peer).await?;
+        assert_eq!(request[40], 0x4C);
+        reply(
+            &mut peer,
+            &request,
+            Some(&[0xCC, 0, 0, 0, 0xA0, 0, 0x34, 0x12, 0xFF]),
+        )
+        .await
+    };
+    let (read, served) = time::timeout(Duration::from_secs(3), async {
+        tokio::join!(client.read_typed_batch(&targets), serve)
+    })
+    .await?;
+    served?;
+    let observations = read?;
+    let observation = &observations[0];
+    assert!(matches!(
+        observation.value,
+        Err(BatchError::DataTypeMismatch { .. })
+    ));
+    assert!(
+        matches!(&observation.binary, Some(PlcValue::Udt(data)) if data.data == [0x34, 0x12, 0xFF])
+    );
     Ok(())
 }
 

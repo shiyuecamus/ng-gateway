@@ -222,7 +222,7 @@ pub struct EthernetIpChannelConfig {
     /// Maximum datatype-probe/Symbol/Template/change-indicator exchanges per native operation.
     #[serde(default = "default_metadata_exchanges")]
     pub max_metadata_exchanges: usize,
-    /// Upper bound for native scalar planning, futures and exchange/result work.
+    /// Maximum bytes per collection plan and its payloads, or per control and its exchange.
     /// SDK output metadata and retained values use the shared gateway ingress domain.
     #[serde(default = "default_pending_bytes")]
     pub max_pending_bytes: usize,

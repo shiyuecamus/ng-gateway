@@ -3,7 +3,6 @@
 use crate::{
     config::{PulsarCompression, PulsarProducerConfig},
     error::NativeFailure,
-    handle::OutboundMessage,
 };
 use ng_gateway_sdk::{
     delivery::{
@@ -14,74 +13,79 @@ use ng_gateway_sdk::{
 };
 use pulsar::{
     compression::Compression,
-    producer::{Producer, ProducerOptions, SendFuture},
+    producer::{Message, Producer, ProducerOptions, SendFuture},
     routing_policy::RoutingPolicy,
-    Error as PulsarError, Executor, Pulsar,
+    Pulsar, TokioExecutor,
 };
 use std::{
     borrow::Cow,
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-use tokio::time;
+use tokio::{task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+/// A cancelled observer leaves the physical creation and its reserved topic bytes here.
+struct PendingProducer {
+    task: JoinHandle<Result<Producer<TokioExecutor>, pulsar::Error>>,
+    topic_bytes: usize,
+}
+
+impl PendingProducer {
+    async fn close(self) -> NorthwardResult<()> {
+        let creation = self
+            .task
+            .await
+            .map_err(|error| NorthwardError::ShutdownIncomplete {
+                reason: format!("Pulsar creation task failed during shutdown: {error}"),
+            })?;
+        let mut producer = match creation {
+            Ok(producer) => producer,
+            Err(error) => {
+                warn!(%error, "Pulsar producer creation failed during shutdown");
+                return Ok(());
+            }
+        };
+        producer.close().await.map_err(|error| {
+            warn!(%error, "Late Pulsar producer close failed");
+            NorthwardError::ShutdownIncomplete {
+                reason: format!("Late Pulsar producer close failed: {error}"),
+            }
+        })
+    }
+}
 
 /// Every native topic producer belongs to exactly one gateway connection attempt.
-pub struct ProducerCache<Exe: Executor> {
-    client: Pulsar<Exe>,
+pub(crate) struct ProducerCache {
+    client: Pulsar<TokioExecutor>,
     config: PulsarProducerConfig,
     /// A scalar count freezes the logical route without expanding partition names.
     routes: BTreeMap<String, u32>,
-    producers: BTreeMap<String, Producer<Exe>>,
+    producers: BTreeMap<String, Producer<TokioExecutor>>,
+    /// The single publisher admits at most one cold creation at a time.
+    pending: Option<PendingProducer>,
     topic_bytes: usize,
-    closing: bool,
-    /// The exact native failure remains with its necessary producers after Session exit.
-    pub(crate) close_failure: Option<ProducerCloseFailure>,
-}
-
-/// Exact retirement failure, retained by the producer owner rather than a waiter.
-#[derive(Debug)]
-pub(crate) enum ProducerCloseFailure {
-    /// Includes typed original ProducerAssociation when supplied by the native owner.
-    Native(PulsarError),
-    /// The total monotonic close deadline elapsed without closure proof.
-    Deadline,
-    /// No representable monotonic deadline could be constructed.
-    ClockRange,
-}
-
-impl From<&ProducerCloseFailure> for NorthwardError {
-    /// Project a borrowed typed retirement failure into the SDK's shutdown contract.
-    fn from(failure: &ProducerCloseFailure) -> Self {
-        let reason = match failure {
-            ProducerCloseFailure::Native(error) => {
-                format!("Pulsar native close was not confirmed: {error}")
-            }
-            ProducerCloseFailure::Deadline => "Pulsar native close deadline elapsed".into(),
-            ProducerCloseFailure::ClockRange => {
-                "Pulsar close deadline exceeds the monotonic clock range".into()
-            }
-        };
-        Self::ShutdownIncomplete { reason }
-    }
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/producer_peer/mod.rs"]
 mod peer_tests;
 
-impl<Exe: Executor> ProducerCache<Exe> {
+impl ProducerCache {
     /// Establish resource budgets without creating background batching workers.
-    pub(crate) fn new(client: Pulsar<Exe>, config: PulsarProducerConfig) -> NorthwardResult<Self> {
+    pub(crate) fn new(
+        client: Pulsar<TokioExecutor>,
+        config: PulsarProducerConfig,
+    ) -> NorthwardResult<Self> {
         config.validate()?;
         Ok(Self {
             client,
             config,
             routes: BTreeMap::new(),
             producers: BTreeMap::new(),
+            pending: None,
             topic_bytes: 0,
-            closing: false,
-            close_failure: None,
         })
     }
 
@@ -91,22 +95,15 @@ impl<Exe: Executor> ProducerCache<Exe> {
         deadline: Instant,
         cancel: &CancellationToken,
         topic: String,
-        message: OutboundMessage,
+        message: Message,
         observer: Option<&Recorder>,
     ) -> Result<SendFuture, DeliveryError> {
-        if self.closing {
-            return Err(DeliveryError::Disconnected);
+        if cancel.is_cancelled() {
+            return Err(DeliveryError::Cancelled);
         }
-        let authorized = || {
-            if cancel.is_cancelled() {
-                return Err(DeliveryError::Cancelled);
-            }
-            if Instant::now() >= deadline {
-                return Err(DeliveryError::TimedOut);
-            }
-            Ok(())
-        };
-        authorized()?;
+        if Instant::now() >= deadline {
+            return Err(DeliveryError::TimedOut);
+        }
         let key = message
             .partition_key
             .as_deref()
@@ -116,9 +113,63 @@ impl<Exe: Executor> ProducerCache<Exe> {
                     "Pulsar stream key must be nonempty and stable".into(),
                 )
             })?;
+        let producer = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(DeliveryError::Cancelled),
+            _ = time::sleep_until(deadline.into()) => return Err(DeliveryError::TimedOut),
+            producer = self.resolve(topic, key, observer) => producer?,
+        };
+        if Instant::now() >= deadline {
+            return Err(DeliveryError::TimedOut);
+        }
+        // With batching disabled and block_queue_if_full == false, the final try_send
+        // and the return of SendFuture happen in one poll. Only a receipt wait can
+        // time out after handoff. Lock and reconnect waits still precede submission.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DeliveryError::Cancelled),
+            _ = time::sleep_until(deadline.into()) => Err(DeliveryError::TimedOut),
+            result = producer.send_non_blocking(message) => result.map_err(|error| NativeFailure::from(error).into()),
+        }
+    }
+
+    async fn adopt_pending(&mut self) -> Result<(), DeliveryError> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        // Await by reference so cancellation cannot detach an in-flight construction.
+        let result = (&mut pending.task).await;
+        if !matches!(result, Ok(Ok(_))) {
+            self.topic_bytes -= pending.topic_bytes;
+        }
+        self.pending = None;
+        let producer = result
+            .map_err(|error| {
+                DeliveryError::Transient(format!("Pulsar creation task failed: {error}"))
+            })?
+            .map_err(NativeFailure::from)?;
+        self.producers.insert(producer.topic().to_owned(), producer);
+        Ok(())
+    }
+
+    async fn collect_previous(&mut self) {
+        // An expired request's construction error must not reject a different topic.
+        if let Err(error) = self.adopt_pending().await {
+            warn!(%error, "Late Pulsar producer creation failed");
+        }
+    }
+
+    async fn resolve(
+        &mut self,
+        topic: String,
+        key: &str,
+        observer: Option<&Recorder>,
+    ) -> Result<&mut Producer<TokioExecutor>, DeliveryError> {
         let partitions = match self.routes.get(&topic) {
             Some(partitions) => *partitions,
             None => {
+                // Reclaim any failed construction's reservation before admitting a new route.
+                self.collect_previous().await;
                 self.check_budget(
                     self.routes.len(),
                     self.config.max_cached_topics,
@@ -135,7 +186,6 @@ impl<Exe: Executor> ProducerCache<Exe> {
                 partitions
             }
         };
-        authorized()?;
         let physical_topic = if partitions == 0 {
             topic
         } else {
@@ -143,9 +193,14 @@ impl<Exe: Executor> ProducerCache<Exe> {
                 RoutingPolicy::compute_partition_index_for_key(key, partitions as usize);
             format!("{topic}-partition-{partition}")
         };
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.task.is_finished() || !self.producers.contains_key(&physical_topic)
+        }) {
+            self.collect_previous().await;
+        }
         if !self.producers.contains_key(&physical_topic) {
-            // Reserve both the cache key and the native TopicProducer's own name.
-            let physical_bytes = physical_topic.len().checked_mul(2).ok_or_else(|| {
+            // The cache key, TopicProducer and ProducerConnection each retain a topic name.
+            let physical_bytes = physical_topic.len().checked_mul(3).ok_or_else(|| {
                 DeliveryError::ConfigurationRejected(
                     "Pulsar topic name byte budget overflow".into(),
                 )
@@ -156,39 +211,26 @@ impl<Exe: Executor> ProducerCache<Exe> {
                 physical_bytes,
                 "physical producer",
             )?;
-            let producer = self
+            let builder = self
                 .client
                 .producer()
                 .with_topic(&physical_topic)
-                .with_options(self.options())
-                .build_single_topic()
-                .await
-                .map_err(NativeFailure::from)?;
+                .with_options(self.options());
             self.topic_bytes += physical_bytes;
-            self.producers.insert(physical_topic.clone(), producer);
+            self.pending = Some(PendingProducer {
+                task: tokio::spawn(builder.build_single_topic()),
+                topic_bytes: physical_bytes,
+            });
+            self.adopt_pending().await?;
         }
-        // Keep an uncancellable producer construction owned until it returns,
-        // including when the caller's send deadline expired during the lookup.
-        authorized()?;
         if let Some(observer) = observer {
             observer.retain(Output::PulsarTopic {
                 topic: Cow::Borrowed(&physical_topic),
             });
         }
-        let producer = self.producers.get_mut(&physical_topic).ok_or_else(|| {
+        self.producers.get_mut(&physical_topic).ok_or_else(|| {
             DeliveryError::ConfigurationRejected("native topic cache lost its producer".into())
-        })?;
-        authorized()?;
-        match producer
-            .submit_once(message, deadline, &|| authorized().is_ok())
-            .await
-        {
-            Ok(receipt) => Ok(receipt),
-            Err(error) => {
-                authorized()?;
-                Err(NativeFailure::from(error).into())
-            }
-        }
+        })
     }
 
     fn check_budget(
@@ -212,35 +254,51 @@ impl<Exe: Executor> ProducerCache<Exe> {
         Ok(())
     }
 
-    /// A replacement attempt is allowed only after every native close succeeds.
-    pub(crate) async fn close(&mut self) -> NorthwardResult<()> {
-        self.closing = true;
-        let Some(deadline) =
-            Instant::now().checked_add(Duration::from_millis(self.config.close_timeout_ms))
-        else {
-            let failure = ProducerCloseFailure::ClockRange;
-            let error = NorthwardError::from(&failure);
-            self.close_failure = Some(failure);
-            return Err(error);
-        };
-        for producer in self.producers.values_mut() {
-            let failure = match time::timeout_at(deadline.into(), producer.close()).await {
-                Ok(Ok(())) => continue,
-                Ok(Err(error)) => ProducerCloseFailure::Native(error),
-                Err(_) => ProducerCloseFailure::Deadline,
-            };
-            let error = NorthwardError::from(&failure);
-            self.close_failure = Some(failure);
-            return Err(error);
+    /// Consume the cache and close physical producers under one shared deadline.
+    pub(crate) async fn close(self) -> NorthwardResult<()> {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(self.config.close_timeout_ms))
+            .ok_or_else(|| NorthwardError::ShutdownIncomplete {
+                reason: "Pulsar close deadline exceeds the monotonic clock range".into(),
+            })?;
+        // Once shutdown starts a late producer can never enter the cache. The cleanup
+        // task owns the slot through close even if the shared shutdown deadline expires.
+        let cleanup = self.pending.map(|pending| tokio::spawn(pending.close()));
+        let mut failure = None;
+        for mut producer in self.producers.into_values() {
+            match time::timeout_at(deadline.into(), producer.close()).await {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => {
+                    failure.get_or_insert_with(|| NorthwardError::ShutdownIncomplete {
+                        reason: format!("Pulsar producer close failed: {error}"),
+                    });
+                }
+                Err(_) => {
+                    failure.get_or_insert_with(|| NorthwardError::ShutdownIncomplete {
+                        reason: "Pulsar producer close deadline elapsed".into(),
+                    });
+                    break;
+                }
+            }
         }
-        self.close_failure = None;
-        self.producers.clear();
-        self.routes.clear();
-        self.topic_bytes = 0;
-        Ok(())
+        if let Some(cleanup) = cleanup {
+            let result = match time::timeout_at(deadline.into(), cleanup).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => Err(NorthwardError::ShutdownIncomplete {
+                    reason: format!("Pulsar creation cleanup task failed: {error}"),
+                }),
+                Err(_) => Err(NorthwardError::ShutdownIncomplete {
+                    reason: "Pulsar creation cleanup deadline elapsed".into(),
+                }),
+            };
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 
-    /// Disable the SDK's detached batch send/retry tasks; core owns payload batches.
+    /// Keep batching in Core and let the native producer handle protocol retries.
     fn options(&self) -> ProducerOptions {
         let compression = match self.config.compression {
             PulsarCompression::None => Compression::None,
@@ -263,10 +321,9 @@ impl<Exe: Executor> ProducerCache<Exe> {
 #[cfg(test)]
 mod tests {
     use super::ProducerCache;
-    use crate::{config::PulsarProducerConfig, executor::PulsarExecutor, handle::OutboundMessage};
-    use ng_gateway_runtime::admission::ByteBudget;
+    use crate::config::PulsarProducerConfig;
     use ng_gateway_sdk::{delivery::DeliveryError, error::NorthwardError};
-    use pulsar::{routing_policy::RoutingPolicy, Pulsar, TokioExecutor};
+    use pulsar::{producer::Message, routing_policy::RoutingPolicy, Pulsar, TokioExecutor};
     use reqwest::{Client, StatusCode};
     use serde_json::Value;
     use std::{
@@ -293,10 +350,7 @@ mod tests {
     #[ignore = "requires an isolated Pulsar broker on 127.0.0.1:16650"]
     async fn broker_receipt_close_and_cache_quota_are_native_boundaries(
     ) -> Result<(), Box<dyn Error>> {
-        let original = ByteBudget::try_new(1024 * 1024)?;
-        let root = original.used_bytes();
-        let work = PulsarExecutor::new(&original, 64, 2)?;
-        let client = Pulsar::builder("pulsar://127.0.0.1:16650", work.clone())
+        let client = Pulsar::builder("pulsar://127.0.0.1:16650", TokioExecutor)
             .build()
             .await?;
         let config = PulsarProducerConfig {
@@ -308,12 +362,11 @@ mod tests {
             "persistent://public/default/ng-p4-native-{}",
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let message = || OutboundMessage {
-            data_owner: None,
+        let message = || Message {
             payload: b"state".to_vec(),
             partition_key: Some("device-1".into()),
             properties: HashMap::new(),
-            event_time: None,
+            ..Default::default()
         };
         let receipt = cache
             .send(
@@ -338,20 +391,7 @@ mod tests {
             Err(DeliveryError::ConfigurationRejected(_))
         ));
         cache.close().await?;
-        assert!(cache.producers.is_empty());
-        assert!(matches!(
-            cache
-                .send(
-                    Instant::now() + Duration::from_secs(10),
-                    &CancellationToken::new(),
-                    topic.clone(),
-                    message(),
-                    None
-                )
-                .await,
-            Err(DeliveryError::Disconnected)
-        ));
-        let mut replacement = ProducerCache::new(client, config)?;
+        let mut replacement = ProducerCache::new(client.clone(), config)?;
         time::timeout(
             Duration::from_secs(10),
             replacement
@@ -367,7 +407,7 @@ mod tests {
         .await??;
         replacement.close().await?;
         let mut bytes_limited = ProducerCache::new(
-            replacement.client.clone(),
+            client,
             PulsarProducerConfig {
                 max_cached_topic_bytes: 1,
                 ..PulsarProducerConfig::default()
@@ -387,12 +427,6 @@ mod tests {
         ));
         assert!(bytes_limited.producers.is_empty());
         bytes_limited.close().await?;
-        drop(bytes_limited);
-        drop(replacement);
-        drop(cache);
-        work.shutdown().await?;
-        drop(work);
-        assert_eq!(original.used_bytes(), root);
         Ok(())
     }
 
@@ -485,8 +519,8 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "pauses the explicitly owned NG_TEST_PULSAR_CONTAINER_ID broker; supply context/owner and run alone"]
-    async fn unconfirmed_native_close_retains_producers_and_rejects_new_sends(
-    ) -> Result<(), Box<dyn Error>> {
+    async fn paused_broker_returns_unconfirmed_close_at_the_deadline() -> Result<(), Box<dyn Error>>
+    {
         let client = Pulsar::builder("pulsar://127.0.0.1:16650", TokioExecutor)
             .build()
             .await?;
@@ -497,12 +531,11 @@ mod tests {
                 ..PulsarProducerConfig::default()
             },
         )?;
-        let message = || OutboundMessage {
-            data_owner: None,
+        let message = || Message {
             payload: b"state".to_vec(),
             partition_key: Some("device-1".into()),
             properties: HashMap::new(),
-            event_time: None,
+            ..Default::default()
         };
         let topic = format!(
             "persistent://public/default/ng-p4-close-failure-{}",
@@ -526,19 +559,6 @@ mod tests {
             cache.close().await,
             Err(NorthwardError::ShutdownIncomplete { .. })
         ));
-        assert_eq!(cache.producers.len(), 1);
-        assert!(matches!(
-            cache
-                .send(
-                    Instant::now() + Duration::from_secs(10),
-                    &CancellationToken::new(),
-                    topic,
-                    message(),
-                    None
-                )
-                .await,
-            Err(DeliveryError::Disconnected)
-        ));
         drop(paused);
         Ok(())
     }
@@ -559,10 +579,7 @@ mod tests {
             .send()
             .await?
             .error_for_status()?;
-        let original = ByteBudget::try_new(1024 * 1024)?;
-        let root = original.used_bytes();
-        let work = PulsarExecutor::new(&original, 64, 2)?;
-        let client = Pulsar::builder("pulsar://127.0.0.1:16650", work.clone())
+        let client = Pulsar::builder("pulsar://127.0.0.1:16650", TokioExecutor)
             .build()
             .await?;
         let config = PulsarProducerConfig {
@@ -580,12 +597,11 @@ mod tests {
             .map(|index| format!("second-{index}"))
             .find(|key| RoutingPolicy::compute_partition_index_for_key(key, 64) != selected)
             .ok_or("missing second key fixture")?;
-        let message = |key: &str| OutboundMessage {
-            data_owner: None,
+        let message = |key: &str| Message {
             payload: b"state".to_vec(),
             partition_key: Some(key.into()),
             properties: HashMap::new(),
-            event_time: None,
+            ..Default::default()
         };
         for _ in 0..3 {
             time::timeout(
@@ -610,7 +626,7 @@ mod tests {
             .all(|producer| producer.partitions().is_none()));
         let physical = format!("{topic}-partition-{selected}");
         assert!(cache.producers.contains_key(&physical));
-        assert_eq!(cache.topic_bytes, topic.len() + 2 * physical.len());
+        assert_eq!(cache.topic_bytes, topic.len() + 3 * physical.len());
         let stats: Value = admin
             .get(format!("{admin_topic}-partition-{selected}/stats"))
             .send()
@@ -683,7 +699,7 @@ mod tests {
             .producers
             .contains_key(&format!("{topic}-partition-{next}")));
         replacement.close().await?;
-        let name_bytes = topic.len() + 2 * format!("{topic}-partition-{next}").len();
+        let name_bytes = topic.len() + 3 * format!("{topic}-partition-{next}").len();
         let mut byte_limited = ProducerCache::new(
             client,
             PulsarProducerConfig {
@@ -706,12 +722,6 @@ mod tests {
         assert!(byte_limited.producers.is_empty());
         assert_eq!(byte_limited.topic_bytes, topic.len());
         byte_limited.close().await?;
-        drop(replacement);
-        drop(cache);
-        drop(byte_limited);
-        work.shutdown().await?;
-        drop(work);
-        assert_eq!(original.used_bytes(), root);
         Ok(())
     }
 }

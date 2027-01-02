@@ -30,7 +30,7 @@ fn build_connection_group() -> Node {
                 label: ui_text!(en = "Additional CA PEM file", zh = "附加 CA PEM 文件"),
                 data_type: UiDataType::String,
                 default_value: None,
-                order: Some(10),
+                order: Some(5),
                 ui: Some(UiProps {
                     help: Some(ui_text!(
                         en = "Optional local certificate-only PEM bundle for pulsar+ssl. Added to the native Mozilla trust roots; leave blank to use those roots alone. Certificate and hostname verification are always enabled. Update the persisted configuration to replace active trust or credentials.",
@@ -49,7 +49,7 @@ fn build_connection_group() -> Node {
                 label: ui_text!(en = "Maximum CA bundle bytes", zh = "CA 文件字节上限"),
                 data_type: UiDataType::Integer,
                 default_value: Some(json!(65536)),
-                order: Some(11),
+                order: Some(6),
                 ui: None,
                 rules: Some(Rules {
                     required: Some(RuleValue::Value(true)),
@@ -64,7 +64,7 @@ fn build_connection_group() -> Node {
                 label: ui_text!(en = "Maximum additional CA certificates", zh = "附加 CA 证书数量上限"),
                 data_type: UiDataType::Integer,
                 default_value: Some(json!(64)),
-                order: Some(12),
+                order: Some(7),
                 ui: None,
                 rules: Some(Rules {
                     required: Some(RuleValue::Value(true)),
@@ -128,103 +128,15 @@ fn build_connection_group() -> Node {
                 when: None,
             })),
             Node::Field(Box::new(Field {
-                path: "connection.maxAsyncTasks".into(),
-                label: ui_text!(
-                    en = "Maximum native async tasks",
-                    zh = "原生异步任务数量上限"
-                ),
+                path: "connection.maxFrameBytes".into(),
+                label: ui_text!(en = "Maximum frame and decoded payload bytes", zh = "帧与解压载荷字节上限"),
                 data_type: UiDataType::Integer,
-                default_value: Some(json!(4096)),
+                default_value: Some(json!(8 * 1024 * 1024)),
                 order: Some(4),
                 ui: None,
                 rules: Some(Rules {
                     required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1.0)),
-                    ..Default::default()
-                }),
-                when: None,
-            })),
-            Node::Field(Box::new(Field {
-                path: "connection.maxBlockingTasks".into(),
-                label: ui_text!(
-                    en = "Maximum native blocking tasks",
-                    zh = "原生阻塞任务数量上限"
-                ),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(8)),
-                order: Some(5),
-                ui: None,
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1.0)),
-                    ..Default::default()
-                }),
-                when: None,
-            })),
-            Node::Field(Box::new(Field {
-                path: "connection.maxFrameBytes".into(),
-                label: ui_text!(en = "Maximum native frame bytes", zh = "原生帧字节数上限"),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(8 * 1024 * 1024)),
-                order: Some(6),
-                ui: None,
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
                     min: Some(RuleValue::Value(8.0)),
-                    max: Some(RuleValue::Value(u32::MAX as f64)),
-                    ..Default::default()
-                }),
-                when: None,
-            })),
-            Node::Field(Box::new(Field {
-                path: "connection.maxDataRequests".into(),
-                label: ui_text!(
-                    en = "Maximum pending data requests",
-                    zh = "待处理数据请求上限"
-                ),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(256)),
-                order: Some(7),
-                ui: None,
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1.0)),
-                    max: Some(RuleValue::Value(u32::MAX as f64)),
-                    ..Default::default()
-                }),
-                when: None,
-            })),
-            Node::Field(Box::new(Field {
-                path: "connection.maxControlRequests".into(),
-                label: ui_text!(
-                    en = "Maximum pending control requests",
-                    zh = "待处理控制请求上限"
-                ),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(32)),
-                order: Some(8),
-                ui: None,
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1.0)),
-                    max: Some(RuleValue::Value(u32::MAX as f64)),
-                    ..Default::default()
-                }),
-                when: None,
-            })),
-            Node::Field(Box::new(Field {
-                path: "connection.maxControlMessages".into(),
-                label: ui_text!(
-                    en = "Maximum queued control messages",
-                    zh = "控制消息队列上限"
-                ),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(128)),
-                order: Some(9),
-                ui: None,
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1.0)),
                     max: Some(RuleValue::Value(u32::MAX as f64)),
                     ..Default::default()
                 }),
@@ -382,7 +294,7 @@ fn build_uplink_producer_group() -> Node {
                 ),
                 data_type: UiDataType::Integer,
                 default_value: Some(json!(10000)),
-                order: Some(4),
+                order: Some(5),
                 ui: None,
                 rules: Some(Rules {
                     min: Some(RuleValue::Value(1.0)),
@@ -423,39 +335,6 @@ fn build_uplink_group() -> Node {
                     ..Default::default()
                 }),
                 when: None,
-            })),
-            Node::Field(Box::new(Field {
-                path: "uplink.outboundQueueCapacity".into(),
-                label: ui_text!(en = "Outbound Queue Capacity", zh = "出站队列容量"),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(1024)),
-                order: Some(2),
-                ui: Some(UiProps {
-                    help: Some(ui_text!(
-                        en = "Internal bounded queue capacity (handle -> publisher task). Increase this for high throughput or many topics to reduce `outbound queue rejected`.",
-                        zh = "插件内部有界队列容量（handle -> publisher task）。高吞吐或 topic 很多时可适当增大，减少 `outbound queue rejected`。"
-                    )),
-                    ..Default::default()
-                }),
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1.0)),
-                    ..Default::default()
-                }),
-                when: Some(vec![
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(true),
-                        effect: WhenEffect::Visible,
-                    },
-                    When {
-                        target: "uplink.enabled".into(),
-                        operator: Operator::Eq,
-                        value: json!(false),
-                        effect: WhenEffect::Invisible,
-                    },
-                ]),
             })),
             build_uplink_producer_group(),
             build_uplink_event_group(
@@ -505,59 +384,11 @@ fn build_downlink_group() -> Node {
                 when: None,
             })),
             Node::Field(Box::new(Field {
-                path: "downlink.maxDecodedPayloadBytes".into(),
-                label: ui_text!(
-                    en = "Maximum decoded payload bytes",
-                    zh = "解码载荷字节上限"
-                ),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(8388608)),
-                order: Some(2),
-                ui: None,
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1.0)),
-                    max: Some(RuleValue::Value(u32::MAX as f64)),
-                    ..Default::default()
-                }),
-                when: None,
-            })),
-            Node::Field(Box::new(Field {
-                path: "downlink.maxBatchMessages".into(),
-                label: ui_text!(en = "Maximum batch messages", zh = "单批消息数量上限"),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(4096)),
-                order: Some(3),
-                ui: None,
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1.0)),
-                    max: Some(RuleValue::Value(i32::MAX as f64)),
-                    ..Default::default()
-                }),
-                when: None,
-            })),
-            Node::Field(Box::new(Field {
-                path: "downlink.maxZstdWindowBytes".into(),
-                label: ui_text!(en = "Maximum Zstd window bytes", zh = "Zstd 窗口字节上限"),
-                data_type: UiDataType::Integer,
-                default_value: Some(json!(8388608)),
-                order: Some(4),
-                ui: None,
-                rules: Some(Rules {
-                    required: Some(RuleValue::Value(true)),
-                    min: Some(RuleValue::Value(1024.0)),
-                    max: Some(RuleValue::Value(u32::MAX as f64)),
-                    ..Default::default()
-                }),
-                when: None,
-            })),
-            Node::Field(Box::new(Field {
                 path: "downlink.maxPhysicalConsumers".into(),
                 label: ui_text!(en = "Maximum physical consumers", zh = "物理订阅数量上限"),
                 data_type: UiDataType::Integer,
                 default_value: Some(json!(256)),
-                order: Some(5),
+                order: Some(2),
                 ui: None,
                 rules: Some(Rules {
                     required: Some(RuleValue::Value(true)),
@@ -575,7 +406,7 @@ fn build_downlink_group() -> Node {
                 ),
                 data_type: UiDataType::Integer,
                 default_value: Some(json!(262144)),
-                order: Some(6),
+                order: Some(3),
                 ui: None,
                 rules: Some(Rules {
                     required: Some(RuleValue::Value(true)),
@@ -590,7 +421,7 @@ fn build_downlink_group() -> Node {
                 label: ui_text!(en = "Consumer receive queue size", zh = "下行接收队列容量"),
                 data_type: UiDataType::Integer,
                 default_value: Some(json!(128)),
-                order: Some(7),
+                order: Some(4),
                 ui: None,
                 rules: Some(Rules {
                     required: Some(RuleValue::Value(true)),
@@ -605,7 +436,7 @@ fn build_downlink_group() -> Node {
                 label: ui_text!(en = "Core control registration deadline (ms)", zh = "Core 控制登记期限（毫秒）"),
                 data_type: UiDataType::Integer,
                 default_value: Some(json!(120000)),
-                order: Some(8),
+                order: Some(5),
                 ui: None,
                 rules: Some(Rules {
                     required: Some(RuleValue::Value(true)),
@@ -620,7 +451,7 @@ fn build_downlink_group() -> Node {
                 label: ui_text!(en = "Negative acknowledgement redelivery delay (ms)", zh = "否定确认重投延迟（毫秒）"),
                 data_type: UiDataType::Integer,
                 default_value: Some(json!(1000)),
-                order: Some(9),
+                order: Some(6),
                 ui: None,
                 rules: Some(Rules {
                     required: Some(RuleValue::Value(true)),
@@ -630,16 +461,16 @@ fn build_downlink_group() -> Node {
                 }),
                 when: None,
             })),
-            build_downlink_event_group("writePoint", ui_text!(en = "Write Point", zh = "写点"), 10),
+            build_downlink_event_group("writePoint", ui_text!(en = "Write Point", zh = "写点"), 7),
             build_downlink_event_group(
                 "commandReceived",
                 ui_text!(en = "Command Received", zh = "命令下发"),
-                11,
+                8,
             ),
             build_downlink_event_group(
                 "rpcResponseReceived",
                 ui_text!(en = "RPC Response Received", zh = "RPC 响应"),
-                12,
+                9,
             ),
         ],
     })
@@ -850,8 +681,8 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                                     items: vec![
                                         EnumItem { key: json!("none"), label: ui_text!(en = "None", zh = "无") },
                                         EnumItem { key: json!("json_pointer"), label: ui_text!(en = "JSON Pointer", zh = "JSON Pointer") },
-                                        EnumItem { key: json!("pulsar_property"), label: ui_text!(en = "Pulsar Property", zh = "Pulsar 属性") },
-                                        EnumItem { key: json!("pulsar_key"), label: ui_text!(en = "Pulsar Key", zh = "Pulsar Key") },
+                                        EnumItem { key: json!("property"), label: ui_text!(en = "Pulsar Property", zh = "Pulsar 属性") },
+                                        EnumItem { key: json!("key"), label: ui_text!(en = "Pulsar Key", zh = "Pulsar Key") },
                                     ],
                                 },
                                 default_value: Some(json!("none")),
@@ -918,7 +749,7 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                                         ],
                                     },
                                     UnionCase {
-                                        case_value: json!("pulsar_property"),
+                                        case_value: json!("property"),
                                         children: vec![
                                             Node::Field(Box::new(Field {
                                                 path: payload_filter_key_path.clone(),
@@ -953,7 +784,7 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                                         ],
                                     },
                                     UnionCase {
-                                        case_value: json!("pulsar_key"),
+                                        case_value: json!("key"),
                                         children: vec![Node::Field(Box::new(Field {
                                             path: payload_filter_equals_path.clone(),
                                             label: ui_text!(en = "Equals", zh = "等于"),

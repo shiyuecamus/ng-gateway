@@ -8,14 +8,6 @@ use crate::{
     DeserializeMessage, Error, Payload,
 };
 
-/// The exact consumer owner and connection generation that delivered a member.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeliverySource {
-    pub(super) consumer: u64,
-    pub(super) generation: u64,
-    pub(super) connection: uuid::Uuid,
-}
-
 /// a message received by a consumer
 ///
 /// it is generic over the type it can be deserialized to
@@ -27,10 +19,7 @@ pub struct Message<T> {
     pub payload: Payload,
     /// contains the message's id and batch size data
     pub message_id: MessageData,
-    pub(super) original: Option<DeliverySource>,
     pub(super) _phantom: PhantomData<T>,
-    /// Caller data capacity remains owned while this native message and its topic remain live.
-    pub data_owner: Option<bytes::Bytes>,
 }
 
 impl<T> Message<T> {
@@ -39,15 +28,8 @@ impl<T> Message<T> {
             topic: topic.to_string(),
             message_id,
             payload,
-            original: None,
             _phantom: PhantomData,
-            data_owner: None,
         }
-    }
-
-    /// Messages constructed outside a native consumer have no acknowledgement authority.
-    pub fn delivery_source(&self) -> Option<DeliverySource> {
-        self.original
     }
 
     /// Pulsar metadata for the message
@@ -135,7 +117,6 @@ mod tests {
                     ..Default::default()
                 },
                 data: vec![],
-                data_owner: None,
             },
         )
     }

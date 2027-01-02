@@ -51,36 +51,20 @@ pub struct WriteCompletion {
     /// Full service/general/additional status; acceptance does not prove field actuation.
     pub status: CipResponse,
 }
-/// Original aggregate type-prefixed value and immutable command-work capacities.
+/// Limits the complete type-prefixed CIP value across all write fragments.
 #[derive(Debug, Clone, Copy)]
 pub struct WriteLimits {
     /// Complete native type/descriptor plus value bytes across fragments.
     pub value_bytes: usize,
-    /// Native preparation/encoded/packet working data admitted before ownership growth.
-    pub working_bytes: usize,
 }
 impl WriteLimits {
     fn validate(self) -> Result<()> {
-        if self.value_bytes < 3 || self.working_bytes == 0 {
+        if self.value_bytes < 3 {
             return Err(EtherNetIpError::Protocol(
-                "Invalid native write capacities".into(),
+                "Invalid native write value limit".into(),
             ));
         }
         Ok(())
-    }
-    /// Conservative owned encoded/payload/packet work for one original native control.
-    pub fn required_working_bytes(value_bytes: usize, response_bytes: usize) -> Result<usize> {
-        value_bytes
-            .checked_mul(8)
-            .and_then(|bytes| bytes.checked_add(response_bytes.checked_mul(4)?))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    8192 + std::mem::size_of::<WritePlan>() + std::mem::size_of::<WriteFailure>(),
-                )
-            })
-            .ok_or_else(|| {
-                EtherNetIpError::Protocol("Native control working layout overflow".into())
-            })
     }
     fn value(self, bytes: usize) -> Result<()> {
         if bytes > self.value_bytes {
@@ -101,10 +85,6 @@ pub struct WritePlan {
     generation: u64,
 }
 impl WritePlan {
-    /// Fixed owned error completion layout reserved by the host before native preparation.
-    pub const fn failure_storage_bytes() -> usize {
-        std::mem::size_of::<WriteFailure>()
-    }
     /// Resolve native width and construct the immutable packet before the caller's dispatch grant.
     /// Reject shared transports before preparation performs any I/O.
     pub async fn prepare(
@@ -126,21 +106,6 @@ impl WritePlan {
                 })?
                 .begin_control();
             limits.validate()?;
-            let response_bytes = client
-                .operation
-                .as_ref()
-                .ok_or_else(|| {
-                    EtherNetIpError::Protocol("Missing native control operation".into())
-                })?
-                .response_bytes();
-            if WriteLimits::required_working_bytes(limits.value_bytes, response_bytes)?
-                > limits.working_bytes
-            {
-                return Err(EtherNetIpError::MetadataCapacity {
-                    resource: "control working bytes",
-                    limit: limits.working_bytes,
-                });
-            }
             target.validate_read_capacity()?;
             target.validate_write(&value)?;
             let admission = client.controller.ok_or_else(|| {
@@ -257,24 +222,6 @@ impl WritePlan {
                 limits.value(bytes)?;
                 vec![client.build_write_request(target.name(), &value)?]
             };
-            let packet_bytes =
-                packets
-                    .iter()
-                    .try_fold(std::mem::size_of::<Self>(), |total, packet| {
-                        total
-                            .checked_add(std::mem::size_of::<Vec<u8>>() + packet.capacity())
-                            .ok_or_else(|| {
-                                EtherNetIpError::Protocol(
-                                    "Prepared control packet capacity overflow".into(),
-                                )
-                            })
-                    })?;
-            if packet_bytes > limits.working_bytes {
-                return Err(EtherNetIpError::MetadataCapacity {
-                    resource: "control working bytes",
-                    limit: limits.working_bytes,
-                });
-            }
             if packets.iter().any(|packet| packet.len() > 494) {
                 return Err(EtherNetIpError::Protocol(
                     "Prepared native command exceeds original single-packet service capacity"
@@ -793,16 +740,6 @@ impl EipClient {
                 .checked_add(descriptor)
                 .ok_or_else(|| EtherNetIpError::Protocol("Control value length overflow".into()))?,
         )?;
-        let working = payload_len
-            .checked_mul(8)
-            .and_then(|bytes| bytes.checked_add(4096))
-            .ok_or_else(|| EtherNetIpError::Protocol("Control prepared layout overflow".into()))?;
-        if working > limits.working_bytes {
-            return Err(EtherNetIpError::MetadataCapacity {
-                resource: "control working bytes",
-                limit: limits.working_bytes,
-            });
-        }
         self.admit_metadata_model(payload_len.checked_mul(3).ok_or_else(|| {
             EtherNetIpError::Protocol("STRING prepared payload layout overflow".into())
         })?)?;
@@ -944,11 +881,13 @@ fn checked_reply(data: &[u8], expected: u8) -> Result<CipResponse> {
 mod tests {
     use super::*;
     #[test]
-    fn value_and_work_limits_refuse_exact_boundary_overflow() -> Result<()> {
-        let limits = WriteLimits {
-            value_bytes: 6,
-            working_bytes: 8192,
-        };
+    fn value_limit_requires_a_typed_value_and_rejects_one_byte_over() -> Result<()> {
+        assert!(matches!(
+            WriteLimits { value_bytes: 2 }.validate(),
+            Err(EtherNetIpError::Protocol(_))
+        ));
+        WriteLimits { value_bytes: 3 }.validate()?;
+        let limits = WriteLimits { value_bytes: 6 };
         limits.value(6)?;
         assert!(matches!(
             limits.value(7),
@@ -957,9 +896,6 @@ mod tests {
                 limit: 6
             })
         ));
-        assert!(WriteLimits::required_working_bytes(usize::MAX, 1).is_err());
-        assert!(WriteLimits::required_working_bytes(1, usize::MAX).is_err());
-        assert!(WriteLimits::required_working_bytes(6, 64)? > 8192);
         Ok(())
     }
 

@@ -14,10 +14,7 @@ use ng_gateway_sdk::{
     southward::{types::AccessMode, RuntimeDevice, RuntimeParameter, RuntimePoint},
 };
 use rust_ethernet_ip::{
-    client::{
-        selection::TagSelection,
-        write::{WriteFailure as WriteWriteFailure, WriteLimits},
-    },
+    client::{selection::TagSelection, write::WriteFailure as WriteWriteFailure},
     EtherNetIpError, PlcValue,
 };
 use rust_ethernet_ip_protocol::{cip::CipResponse, values::ValueCodec};
@@ -252,7 +249,7 @@ impl PreparedTagWrite {
     }
 }
 
-/// Check borrowed host inputs and size the original control working lease before cloning.
+/// Bound the prepared inputs and one in-flight write before cloning any values.
 pub(crate) fn working_bytes(
     request: &ControlBindingRequest<'_>,
     profile: ValueCodec,
@@ -263,48 +260,56 @@ pub(crate) fn working_bytes(
     let invalid = || DriverError::ResourceExhausted {
         resource: "CIP original control working capacity".into(),
     };
-    let input_bytes = |value: &NGValue, wire: DataType| -> DriverResult<usize> {
-        if let NGValue::String(text) = value {
-            let encoded = profile
-                .encoded_len(text)
-                .map_err(|error| DriverError::ValidationError(error.to_string()))?;
-            if encoded
-                .checked_add(3)
-                .is_none_or(|bytes| bytes > value_limit)
-            {
-                return Err(invalid());
-            }
-            return Ok(text.len());
-        }
-        let wire_bytes = match wire {
-            DataType::Boolean | DataType::Int8 | DataType::UInt8 => 3,
-            DataType::Int16 | DataType::UInt16 => 4,
-            DataType::Int32 | DataType::UInt32 | DataType::Float32 => 6,
-            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => 10,
-            _ => 10,
+    let input_bytes =
+        |address: &TagSelection, value: &NGValue, wire: DataType| -> DriverResult<usize> {
+            let retained = if let NGValue::String(text) = value {
+                let encoded = profile
+                    .encoded_len(text)
+                    .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+                if encoded
+                    .checked_add(3)
+                    .is_none_or(|bytes| bytes > value_limit)
+                {
+                    return Err(invalid());
+                }
+                text.len()
+            } else {
+                let wire_bytes = match wire {
+                    DataType::Boolean | DataType::Int8 | DataType::UInt8 => 3,
+                    DataType::Int16 | DataType::UInt16 => 4,
+                    DataType::Int32 | DataType::UInt32 | DataType::Float32 => 6,
+                    _ => 10,
+                };
+                if wire_bytes > value_limit {
+                    return Err(invalid());
+                }
+                wire_bytes
+            };
+            retained
+                .checked_add(address.name().len())
+                .and_then(|bytes| bytes.checked_add(address.path().len()))
+                .ok_or_else(invalid)
         };
-        if wire_bytes > value_limit {
-            return Err(invalid());
-        }
-        Ok(0)
-    };
-    let (count, input_bytes) = match request {
+    let inputs = match request {
         ControlBindingRequest::Method { .. } => {
             return Err(DriverError::CapabilityNotSupported {
                 capability_id: "control.method".into(),
             })
         }
         ControlBindingRequest::Point { point, value, .. } => {
+            if count_limit == 0 {
+                return Err(invalid());
+            }
             let point = point
                 .downcast_ref::<EthernetIpPoint>()
                 .ok_or_else(|| DriverError::InvalidEntity("Point is not EtherNet/IP".into()))?;
-            (1, input_bytes(value, point.wire_data_type())?)
+            input_bytes(&point.target.address, value, point.wire_data_type())?
         }
         ControlBindingRequest::Action { parameters, .. } => {
-            if parameters.len() > count_limit {
+            if parameters.is_empty() || parameters.len() > count_limit {
                 return Err(invalid());
             }
-            let bytes = parameters
+            parameters
                 .iter()
                 .try_fold(0usize, |sum, (parameter, value)| {
                     let parameter =
@@ -313,25 +318,19 @@ pub(crate) fn working_bytes(
                             .ok_or_else(|| {
                                 DriverError::InvalidEntity("Parameter is not EtherNet/IP".into())
                             })?;
-                    sum.checked_add(input_bytes(value, parameter.wire_data_type())?)
-                        .ok_or_else(invalid)
-                })?;
-            (parameters.len(), bytes)
+                    sum.checked_add(input_bytes(
+                        &parameter.target.address,
+                        value,
+                        parameter.wire_data_type(),
+                    )?)
+                    .ok_or_else(invalid)
+                })?
         }
     };
-    if count == 0 || count > count_limit {
-        return Err(invalid());
-    }
-    // Borrowed inputs become native values/addresses; one active slot performs native preparation.
-    let inputs = input_bytes
-        .checked_mul(2)
-        .and_then(|bytes| {
-            bytes.checked_add(count.checked_mul(mem::size_of::<PreparedTagWrite>() + 2048)?)
-        })
-        .ok_or_else(invalid)?;
-    let native = WriteLimits::required_working_bytes(value_limit, response_limit)
-        .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
-    inputs.checked_add(native).ok_or_else(invalid)
+    inputs
+        .checked_add(value_limit)
+        .and_then(|bytes| bytes.checked_add(response_limit))
+        .ok_or_else(invalid)
 }
 
 pub(crate) fn prepare(
@@ -574,10 +573,8 @@ mod tests {
 
     #[test]
     fn different_tag_roots_share_plc_exclusion_but_distinct_plcs_do_not() -> AnyhowResult<()> {
-        let authority = Uuid::from_u128(1)
-            .try_into()
-            .expect("non-nil test authority");
-        let another = Uuid::from_u128(2).try_into().expect("another non-nil PLC");
+        let authority = Uuid::from_u128(1).try_into()?;
+        let another = Uuid::from_u128(2).try_into()?;
         let first = binding(
             authority,
             &[PreparedTagWrite::new(

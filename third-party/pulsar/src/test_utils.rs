@@ -2,7 +2,11 @@
 use crate::{client::Pulsar, executor::TokioExecutor};
 
 /// Wrapper for the Tokio executor
-#[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
 #[cfg(test)]
 pub async fn new_pulsar() -> Pulsar<TokioExecutor> {
     use log::LevelFilter;

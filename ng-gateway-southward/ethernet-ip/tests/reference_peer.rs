@@ -78,10 +78,7 @@ fn controller_policy() -> ControllerPolicy {
     }
 }
 fn limits() -> WriteLimits {
-    WriteLimits {
-        value_bytes: 65535,
-        working_bytes: 1024 * 1024,
-    }
+    WriteLimits { value_bytes: 65535 }
 }
 
 async fn observe(

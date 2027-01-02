@@ -2,7 +2,7 @@
 
 > **文档定位**：`ng-gateway` 终极重构蓝图 · 供应链治理与基础设施现代化专项设计（只读架构设计，**不修改仓库代码**）  
 > **重构铁律**：**零向前兼容、零 `re-export`、零第三方内部 `ByteBudget` 渗透**；严格对齐总纲 v4.0 **7 阶段零返工路线图（`Stage 0` → `Stage 6`，31 个原子 Green-PR 会话）**：`Stage 0 (S0.1)` 启用 Cargo `resolver = "3"` + `panic = "unwind"`，`Stage 2` 起新建/重写 Crate 直上 Rust 2024，`Stage 4 (S4.7)` 完成全仓 `edition = "2024"` 收口翻转。  
-> **审计输入基线**：[09-third-party-forks.md](../reports/09-third-party-forks.md)、[11-build-vs-buy-third-party-crates.md](../reports/11-build-vs-buy-third-party-crates.md)、根 [Cargo.toml](../../../Cargo.toml#L1-L701) 及 [vendor-provenance.json](../../../ng-gateway-xtask/verification/architecture/vendor-provenance.json#L1-L1610)。
+> **审计输入基线**：[09-third-party-forks.md](../reports/09-third-party-forks.md)、[11-build-vs-buy-third-party-crates.md](../reports/11-build-vs-buy-third-party-crates.md)、[根清单](../../../Cargo.toml)。S2.3 起的协议补丁以[机读台账](../../../third-party/PATCH_MANIFEST.toml)为准。
 
 ---
 
@@ -17,7 +17,7 @@
 | **`third-party/dnp3`** | 保留 `dnp3 1.7.0` 的许可豁免，商业授权由项目所有者与 Step Function I/O 单独处理。S2.2 已按方案 B 切回 crates.io `sfio-rustls-config 0.4.3`，由驱动准备 mTLS 配置。 | 已删除本地 sfio Fork，DNP3 无首方依赖。驱动的 `ByteBudget` 与 `Prepared` 契约在 S3.3 随 `ng-gateway-spi` 迁移。 |
 | **OPC UA `Basic128Rsa15` 和 `Basic256`** | 保留名称和 URI 解析，在通道、令牌与签名入口拒用。`None` 端点沿用原有读写授权。 | S1.3 清退三个密码学 Fork，现代安全策略继续使用上游实现。 |
 | **基础设施 & 纯污染 Fork** | 随跨阶段 Leaf-First 破环序列依次退场：**`Stage 2` Track A（`S2.1`–`S2.5`）**与 Track B（`types`/`macros`/`spi`/`ng-netd`/`ng-iec61850-lint`）并行删 10 个外围 Fork（`jmespath`/`sfio-rustls-config`/7 个 `async-opcua-*`/`tokio`）；**`Stage 3 (S3.1)`** 一次性写对 SeaORM 2.0 删 3 个 DB Fork（`sea-orm`/`sqlx-sqlite`/`futures-intrusive`）；**`Stage 4 (S4.5)`** 一次性写对 Axum 0.8 删 5 个 Web 栈 Fork（`actix-http`/`actix-server`/`h2`/`http_02`/`flate2`），并于 **`Stage 4 (S4.7)`** 串行收口解散 `ng-gateway-runtime`、`ng-gateway-plugin-runtime`、`third-party/triomphe` 与 `maitake_sync::Spinlock`，**Stage 2–4 完整撤除 19 个 Fork** | 累计清除 **1,218,834 行**体外代码、终结 `http 0.2`/`h2 0.3` 锁文件分裂、解除全部 11 个直接 + 1 个间接反向依赖 |
-| **6 个有真实协议补丁的 Fork** | `async-opcua-{core,client,server}`、`pulsar`、`rust-ethernet-ip`、`rust-ethernet-ip-protocol`：**`Stage 2 (S2.3–S2.4)`** 剥离 `ByteBudget` 升至最新上游、落盘 `third-party/PATCH_MANIFEST.toml` 并向社区提精简 PR，设 **6 个月退场期限（`Stage 6 / S6.1`）**；若 EtherNet/IP 到期未合入则收编为薄协议库 `ng-gateway-protocols/cip` | 体外维护面从 29 个 142.9 万行压缩至 `Stage 4 (S4.7)` 末的 **7** 个（6 个极薄协议补丁总 diff < 750 行 + 1 个豁免 `dnp3`），`Stage 6 (S6.1)` 收敛至 0 外部 Fork（仅留豁免 `dnp3`） |
+| **6 个协议 Fork** | S2.3 已重建 Pulsar 并删除 EtherNet/IP 五处跨边界估算。S2.4 登记三个 OPC UA 核心包。S3.3 随 SPI 迁移收编 CIP 并删除两份 EtherNet/IP Fork。 | S4.7 末剩 5 个目录。S6.1 收口 Pulsar 和三个 OPC UA 核心包后，仅保留豁免的 `dnp3`。 |
 | **锁定的 2026 权威替换栈** | `axum 0.8.9` + `axum-extra 0.12.7` + `hyper 1.13` + `tower-http 0.7.1`（`S4.5`）、`tonic 0.14.11` + `tonic-prost 0.14`（`S5.1`–`S5.2`）、`garde 0.23.0`、`utoipa 6.0.0` + `utoipa-axum 0.3.0` + `utoipa-scalar 0.4.0`、`governor 0.10.4` + `tower_governor 0.8.0`（`S4.5`）、`prometheus-client 0.26.0`（`S3.2`）、`jaq-core 3.2.0` + `jaq-std 3.0.5` + `jaq-json 2.0.4`、`serde_json 1.0.158`、`url 2.5.9`（`S2.1`）、`argon2 0.6.0`（`S3.1`）、`rust-embed 8.13.0`（`S4.5`）、`async_zip 0.0.19` + `pcap-file 3.0.0`（`S5.3`）、`gungraun 0.20.2` + `criterion 0.8.2` + `dhat 0.3.3`（`S5.5`）、`tokio-util`（`S4.7`）、`zbus 6.0 #[proxy]`（`S2.8`）、`sea-orm-migration 2.0`（`S3.1`）、`cargo-deny`/`cargo-nextest`/`cargo-machete`/`cargo-semver-checks`/`sccache`（`S0.1`/`S1.1`/`S5.1`） | 削减首方基础设施轮子 **~32,000+ LOC** 与 `ng-gateway-xtask` **~148,000 LOC**，合全仓总减负 **~154 万行（-93.5%）** |
 | **明确不引入的库** | **不引入 `redb` / `fjall`**（ThingsBoard Checkpoint 用极简二进制原子快照，未来 P2 Store-and-Forward 用分段 WAL 环形文件或独立 SQLite WAL）；**不引入 `ts-rs` 作为主线**（统一 `utoipa 6.0 + openapi-typescript` 单一契约主线） | 杜绝额外存储引擎与双套契约工具链膨胀，保持最小依赖攻击面 |
 
@@ -45,18 +45,19 @@ flowchart TD
     subgraph S2["Stage 2 Track A (S2.1–S2.5 · 外围 Leaf-First 删 10 Fork，与 Track B types/macros/spi/netd/lint 并行)"]
         S21["S2.1: jmespath -> jaq-core 3.2.0 + jaq-std 3.0.5 + jaq-json 2.0.4\n删 third-party/jmespath"]
         S22["S2.2: dnp3 方案 B 切回 crates.io sfio-rustls-config 0.4.3\n删除本地 sfio，驱动注入 mTLS 配置"]
-        S23["S2.3: pulsar + rust-ethernet-ip* 剥离 ByteBudget\n落盘 third-party/PATCH_MANIFEST.toml"]
+        S23["S2.3 Pulsar 与 EtherNet/IP 审计整改已签收\n登记 third-party/PATCH_MANIFEST.toml"]
         S24["S2.4: OPC UA 全族升 async-opcua 0.20.1\n删 7 个外围 async-opcua-* + 3 核心薄 Fork 剥离 ByteBudget"]
         S25["S2.5: 替换全仓 9 处 PreparedBlockingTask\n删 third-party/tokio -> crates.io tokio 1.55.1 (最小特性)"]
         S21 --> S22 --> S23 --> S24 --> S25
     end
 
-    subgraph S3["Stage 3 (S3.1–S3.2 · 基于已就位 types 一次性写对存储与监控底座: 删 3 DB Fork)"]
+    subgraph S3["Stage 3 (S3.1–S3.3 · 删 3 个 DB Fork 和 2 个 EtherNet/IP Fork)"]
         S31["S3.1: 合并 storage+repository -> sea-orm 2.0.4 + sea-orm-migration 2.0.4 + argon2 0.6.0\n删 third-party/{sea-orm,sqlx-sqlite,futures-intrusive}"]
         S32["S3.2: ng-gateway-common 迁 prometheus-client 0.26.0\n+ ThingsBoard mqtt_checkpoint.bin 原子快照"]
+        S33["S3.3 EtherNet/IP 迁移 SPI 并收编 ng-gateway-protocols/cip\n删除 rust-ethernet-ip 和 rust-ethernet-ip-protocol"]
     end
 
-    subgraph S4["Stage 4 (S4.5 + S4.7 · 一次性写对 Web 并串行收口: 删 6 Fork, 29 -> 7, 反向依赖归零)"]
+    subgraph S4["Stage 4 (S4.5 + S4.7 · 删 6 Fork, 11 -> 5, 反向依赖归零)"]
         S45["S4.5: ng-gateway-web 迁 axum 0.8.9 + hyper 1.13 + garde 0.23.0 + governor + utoipa 6.0\n删 5 Web 栈 Fork (actix-http/actix-server/h2/http_02/flate2) + compression/ui-*\n第三方反向依赖正式归零!"]
         S47["S4.7: 串行收口 — 解散 ng-gateway-runtime/plugin-runtime/utils + third-party/triomphe\n清零 maitake_sync::Spinlock/ByteBudget + 剩余 Crate 翻转 edition=2024 + 全量 deny.toml"]
         S45 --> S47
@@ -66,10 +67,9 @@ flowchart TD
         S5_ALL["S5.1–S5.2: tonic 0.14.11 + tonic-prost 0.14\nS5.3: async_zip 0.0.19 + pcap-file 3.0.0\nS5.5: gungraun 0.20.2 + criterion 0.8.2 + dhat 0.3.3"]
     end
 
-    subgraph S6["Stage 6 (S6.1 · 6 个月退场期限收口: 清零剩余 6 个协议薄 Fork, 仅留豁免 dnp3)"]
+    subgraph S6["Stage 6 (S6.1 · 6 个月退场期限收口: 清零剩余 4 个协议薄 Fork, 仅留豁免 dnp3)"]
         S6_PR1["async-opcua core/client/server\n上游 PR 合入后删除 3 个 Fork"]
         S6_PR2["pulsar\n上游 PR 合入后删除 Fork"]
-        S6_PR3["rust-ethernet-ip + protocol\nPR 合入或到期收编为 ng-gateway-protocols/cip"]
     end
 
     S0_1 --> S1_A
@@ -78,19 +78,21 @@ flowchart TD
     S1_C --> S22
     S25 --> S31
     S25 --> S32
+    S25 --> S33
+    S27["S2.7 ng-gateway-spi"] --> S33
+    S33 --> S47
     S31 --> S45
     S32 --> S47
     S47 --> S5_ALL
     S5_ALL --> S6_PR1
     S5_ALL --> S6_PR2
-    S5_ALL --> S6_PR3
 ```
 
 ### 1.2 29 个 `third-party/` Fork 全量退场总表（29/29 全覆盖）
 
-> 下表记录重构基线的 29 个目录及当时的改动数量。S1.3 清退前三个目录，S2.1 清退第 15 项，S2.2 清退第 14 项后剩余 **24 个**。实际依赖以 [根清单](../../../Cargo.toml)、独立包的 Cargo 配置和锁文件为准。
+> 下表记录重构基线的 29 个目录及当时的改动数量。S1.3 清退前三个目录，S2.1 清退第 15 项，S2.2 清退第 14 项后剩余 **24 个**。S2.3 未增删目录。第 26 至 28 项的基线体量保留供对照，当前逻辑差异详见 §2.3、§2.4。实际依赖以 [根清单](../../../Cargo.toml)、独立包的 Cargo 配置和锁文件为准。
 
-| # | `third-party/` 目录 / Crate | 原版本 | 现 Rust LOC | 改动/新增文件 | 反向依赖首方 Crate | 退场阶段 / 会话 | 目标上游版本 / 替代库 | 精确调用方剥离步骤 |
+| # | `third-party/` 目录 / Crate | 原版本 | 基线 Rust LOC | 基线改动/新增文件 | 反向依赖首方 Crate | 退场阶段 / 会话 | 目标上游版本 / 替代库 | 精确调用方剥离步骤 |
 |---:|---|---:|---:|---:|---|---|---|---|
 | 1 | `aws-lc-rs` | 1.18.2 | 32,745 | 5 / 0 | 无 | **Stage 1 (`S1.3`)** | crates.io `aws-lc-rs 1.20.0` 与 `aws-lc-sys 0.48.0` | 移除私有特性、密钥转换、旧签名与证书验证器，更新 [RSA 构造](../../../third-party/async-opcua-crypto/src/rsa_key.rs)、[策略校验](../../../third-party/async-opcua-crypto/src/security_policy.rs) 和南北向调用方。 |
 | 2 | `pkcs5` | 0.7.1 | 1,936 | 6 / 0 | 无 | **Stage 1 (`S1.3`)** | crates.io `pkcs5 0.7.1` | S1.3 移除了根清单和 [DNP3](../../../third-party/dnp3/Cargo.toml) 的补丁，以及本地 sfio Fork 的路径和补丁。当时的 `pkcs8 0.10.2` 使用 0.7 线。 |
@@ -117,11 +119,11 @@ flowchart TD
 | 23 | `async-opcua-core` | 0.19.0 | 13,503 | 21 / 12 | **`ng-gateway-runtime`** | **Stage 6 (`S6.1`)** *(Stage 2 `S2.4` 瘦身升 0.20.1)* | crates.io `async-opcua-core >= 0.20.x` | Stage 2 (`S2.4`) 剥离 `ChannelKeys`/`hashbrown` 计费与 `ng-gateway-runtime` 依赖，在 `0.20.1` 上仅留 ~80 行补丁并提 PR；PR 合入或 6 个月到期（`S6.1`）删 `[patch.crates-io]` |
 | 24 | `async-opcua-client` | 0.19.0 | 32,574 | 33 / 30 | **`ng-gateway-runtime`** | **Stage 6 (`S6.1`)** *(Stage 2 `S2.4` 瘦身升 0.20.1)* | crates.io `async-opcua-client >= 0.20.x` | Stage 2 (`S2.4`) 剥离 `transport/admission/*`、`browser/storage.rs` 计费与 `ng-gateway-runtime` 依赖，在 `0.20.1` 上仅留 ~120 行绝对 deadline / `requestHandle` 补丁并提 PR；合入后删除 |
 | 25 | `async-opcua-server` | 0.19.0 | 32,116 | 55 / 13 | **`ng-gateway-runtime`** | **Stage 6 (`S6.1`)** *(Stage 2 `S2.4` 瘦身升 0.20.1)* | crates.io `async-opcua-server >= 0.20.x` | Stage 2 (`S2.4`) 剥离全部 `ByteBudget` 侵入，在 `0.20.1` 上仅留 ~35 行 `run_with` 外部 Endpoint URL 补丁并提 PR；合入后删除 |
-| 26 | `pulsar` | 6.9.1 | 20,815 | 25 / 10 | 无 *(通过回调渗透)* | **Stage 6 (`S6.1`)** *(Stage 2 `S2.3` 剥离计费)* | crates.io `pulsar >= 6.9.x` | Stage 2 (`S2.3`) 剥离 `data_owner`、`command_capacity.rs`、`metadata_backing.rs`、`compress/workspace.rs`、`JoinHandle::External`（删 ~80% 补丁），仅留 Exact-topic / Raw Snappy / EOF drain 提 PR 并登记 `third-party/PATCH_MANIFEST.toml`；合入后删除 |
-| 27 | `rust-ethernet-ip` | 1.2.1 | 22,049 | 10 / 6 | 无 | **Stage 6 (`S6.1`)** *(Stage 2 `S2.3` 剥离估算)* | crates.io `rust-ethernet-ip >= 1.2.x` 或自研 `ng-gateway-protocols/cip` | Stage 2 (`S2.3`) 剥离 `WriteLimits::required_working_bytes` 与 `Operation::storage_bytes()`，将 `WritePlan` 单次写提 PR 并登记 `third-party/PATCH_MANIFEST.toml`；6 个月未合入则收编为 `ng-gateway-protocols/cip` 并删除 Fork |
-| 28 | `rust-ethernet-ip-protocol` | 1.2.1 | 1,986 | 2 / 1 | 无 | **Stage 6 (`S6.1`)** *(Stage 2 `S2.3` 提 PR)* | crates.io `rust-ethernet-ip-protocol >= 1.2.x` 或自研 `ng-gateway-protocols/cip` | Stage 2 (`S2.3`) 整理 `SymbolPage` 与 `TextEncoding`/`ValueCodec` 提上游 PR 并登记 `third-party/PATCH_MANIFEST.toml`；6 个月未合入则随 #27 收编为 `ng-gateway-protocols/cip` 并删除 Fork |
+| 26 | `pulsar` | 6.9.1 | 20,815 | 25 / 10 | 无 | **S6.1** | `upstream-pr` | S2.3 已从官方包重建六项补丁。保留精确主题、解压限制、断线回执、连接保护、Broker 确认及 `prost` 对齐，见 §2.3。 |
+| 27 | `rust-ethernet-ip` | 1.2.1 | 22,049 | 10 / 6 | 无 | **S3.3** | `adopt-in-house` → `ng-gateway-protocols/cip` | S2.3 已删除五处跨边界估算。保留工业读写、单次写入语义和内部 `SchemaLimits`，随驱动迁 SPI 一并收编。 |
+| 28 | `rust-ethernet-ip-protocol` | 1.2.1 | 1,986 | 2 / 1 | 无 | **S3.3** | `adopt-in-house` → `ng-gateway-protocols/cip` | S2.3 仅登记已有差异，源码不变。S3.3 同步收编 `SymbolPage`、`TextEncoding` 和 `ValueCodec`，与第 27 项共同退场。 |
 | 29 | `dnp3` | 1.7.0 | 51,817 | 44 / 5 | 已解除经本地 sfio 的间接依赖 | **豁免**，`S2.2` 已去耦 | 保留原生协议补丁和 `deny.toml` 的许可豁免 | [主站](../../../third-party/dnp3/src/tcp/tls/master.rs) 通过 `TlsClientConfig::from_rustls_config` 接收驱动配置。原生文件接口遵循上游 sfio 语义，保留现有所有权测试。 |
-| **合计** | **29 个目录** | — | **1,428,961** | **833 / 247** | **11 直接 + 1 间接** | **S1:3 / S2:10 / S3:3 / S4:6 / S6:6 / 豁免:1** | **Stage 4 末清零 22 个（剩 7）；Stage 6 清零 28 个（仅留 `dnp3`）** | **全仓反向依赖归零（0 个）** |
+| **合计** | **29 个目录** | — | **1,428,961** | **833 / 247** | **11 直接 + 1 间接** | **S1:3 / S2:10 / S3:5 / S4:6 / S6:4 / 豁免:1** | **Stage 4 末已删 24 个，剩 5 个。Stage 6 末累计删 28 个，仅留 `dnp3`。** | **全仓反向依赖归零（0 个）** |
 
 ---
 
@@ -165,22 +167,23 @@ cargo nextest run --locked --profile ci-pr --build-jobs 2 -j 2 \
 
 完整 M1 还需核对七个协议对端的人工抽检记录及实际 PR CI 用时（≤10 分钟）。单独报告本地验收结果。
 
-#### Stage 2 → Stage 4（Leaf-First 跨阶段破环序列 `S2.1`–`S2.5` → `S3.1`–`S3.2` → `S4.5` → `S4.7`：严禁先删 `ng-gateway-runtime`！）
+#### Stage 2 → Stage 4（Leaf-First 跨阶段破环序列 `S2.1`–`S2.5` → `S3.1`–`S3.3` → `S4.5` → `S4.7`：严禁先删 `ng-gateway-runtime`！）
 
 > [!CAUTION]
-> **破环铁律**：实证显示 `ng-gateway-web` 16 个文件直接读写 `third-party/actix-http` 私有字段 `head.output_owner`，`storage`/`repository` 紧绑 `sqlx-sqlite`/`sea-orm`，7 个 `third-party/async-opcua-*` 反向依赖 `ng-gateway-runtime`。因此**绝不能先删 `ng-gateway-runtime`**！必须保持 `ng-gateway-runtime` 在 `Stage 2`–`Stage 4` 期间作为逐步萎缩的临时兼容层，按以下 **9 个严格自叶向根、100% 独立可编译过测的原子会话**依次合入 `refactor/v1`（其中 `Stage 2` Track A 与新建 `types`/`macros`/`spi`/`ng-netd`/`ng-iec61850-lint` 的 Track B 并行，使 `S3.1` 存储与 `S4.5` Web 均基于已就位的新地基**一次性写对、零返工**），在收官 **`S4.7`** 一键物理解散 `ng-gateway-runtime`、`ng-gateway-plugin-runtime`、`third-party/triomphe` 与 `maitake_sync::Spinlock`：
+> **破环铁律**：实证显示 `ng-gateway-web` 16 个文件直接读写 `third-party/actix-http` 私有字段 `head.output_owner`，`storage`/`repository` 紧绑 `sqlx-sqlite`/`sea-orm`，7 个 `third-party/async-opcua-*` 反向依赖 `ng-gateway-runtime`。因此**绝不能先删 `ng-gateway-runtime`**！必须保持 `ng-gateway-runtime` 在 `Stage 2`–`Stage 4` 期间作为逐步萎缩的临时兼容层，按以下 **10 个严格自叶向根、100% 独立可编译过测的原子会话**依次合入 `refactor/v1`（其中 `Stage 2` Track A 与新建 `types`/`macros`/`spi`/`ng-netd`/`ng-iec61850-lint` 的 Track B 并行，使 `S3.1` 存储与 `S4.5` Web 均基于已就位的新地基**一次性写对、零返工**），在收官 **`S4.7`** 一键物理解散 `ng-gateway-runtime`、`ng-gateway-plugin-runtime`、`third-party/triomphe` 与 `maitake_sync::Spinlock`：
 
 | 顺序 | 所属阶段 / 会话 | 精准改动范围与调用方清理 | 本会话物理退场的 Fork / Crate | 独立可编译保证 |
 |---:|---|---|---|---|
 | **1** | **Stage 2 Track A · `S2.1`** | 已原位迁移 `ng-gateway-northward-codec`，同步 Kafka、Pulsar、基准与测试配置，详见 §3.2.7。 | 已删 `third-party/jmespath` | 保留现有编译入口，S2.7 再建 SPI。 |
 | **2** | **Stage 2 Track A · `S2.2`** | 已按 §1.4 方案 B 锁定 crates.io `sfio-rustls-config 0.4.3`。`ng-driver-dnp3` 用 `ng-gateway-pki` 和 `rustls` 构造配置，保留 SDK 0.7.0 契约至 S3.3。 | 已删 `third-party/sfio-rustls-config` | DNP3 无首方依赖。默认特征与 `unstable,serial,tls-aws-lc` 分别编译。 |
-| **3** | **Stage 2 Track A · `S2.3`** | `third-party/{pulsar,rust-ethernet-ip,rust-ethernet-ip-protocol}` 剥离 `ByteBudget` 与内存估算字段瘦身，落盘 **`third-party/PATCH_MANIFEST.toml`** 并同步适配南北向驱动调用方 | 0 删（3 个协议薄 Fork 瘦身） | 独立连接器，零反向依赖 |
+| **3** | **Stage 2 Track A · `S2.3`** | Pulsar 六项协议补丁、EtherNet/IP 五处估算清理及首方调用方已整改并签收。已建立[补丁台账](../../../third-party/PATCH_MANIFEST.toml)。 | 本阶段保留三个目录 | 三个包均无首方依赖。EtherNet/IP 和 Pulsar 分别在 S3.3、S3.5 迁移前保留 SDK 0.7.0。 |
 | **4** | **Stage 2 Track A · `S2.4`** | OPC UA 全族升 `async-opcua 0.20.1`：清 `opcua`/`opcua-server`/`opcua-codegen` 的 `DecodeScope`/`ByteBudget`/`AdmittedClone`，3 核心薄 Fork（`core`/`client`/`server`）剥离 `ByteBudget` | **删 7 个外围 `async-opcua-*`**（`codegen/xml/types/macros/core-namespace/nodes/crypto`） | 一次消除 7/10 `runtime` 反向依赖，自成闭合子图 |
 | **5** | **Stage 2 Track A · `S2.5`** | 替换全仓 9 处 `PreparedBlockingTask`（`runtime` 2、`native` 2、`southward-transport` 1、`core` 3、`web` 1）为标准 `tokio::task::spawn_blocking` + `Semaphore`，切 crates.io `tokio 1.55.1`（精确最小子特性，禁 `full`/`tracing`） | **删 `third-party/tokio`** | `tokio` Fork 仅此 1 个私有公开符号；Stage 2 Track A 累计删 10 Fork（与 Track B `S2.6`–`S2.9` 并行汇合） |
 | **6** | **Stage 3 Track A · `S3.1`** | 基于 `S2.6` 已就位的 `ng-gateway-types` **一次性写对** `ng-gateway-storage`（`edition = "2024"`）：合并 `storage`+`repository`，清 4 处 `with_sqlite_connection`，切上游 `sea-orm 2.0.4` + `sea-orm-migration 2.0.4` + `sqlx-sqlite` + WAL+FULL + 21 `STRICT` 表 + AES-256-GCM + `argon2 0.6.0` | **删 `third-party/{sea-orm,sqlx-sqlite,futures-intrusive}`**（3 DB Fork） | 消除第 8/10 反向依赖；`web` 仍经 Port 解耦不受影响 |
 | **7** | **Stage 3 Track B · `S3.2`** | 重构 `ng-gateway-common`（`edition = "2024"`）：**`prometheus-client 0.26.0`** 替 `prometheus 0.14` + ~2k 极简工业生命周期 + 75%/90% RSS 软熔断 + ThingsBoard 独立原子快照 `mqtt_checkpoint.bin` | 0 第三方 Fork 删除（移除 `prometheus 0.14` + `resource_quotas.rs`） | 与 `S3.1` 并行，提前解耦监控与配额生命周期 |
-| **8** | **Stage 4 Track C · `S4.5`** *(配 `S4.6` UI-First)* | 基于终态 `types`/`storage`/`core` **一次性写对** `ng-gateway-web`：`axum 0.8.9 + axum-extra 0.12.7 + hyper 1.13 + tower-http 0.7.1 + garde 0.23.0 + tower_governor 0.8.0/governor 0.10.4 + utoipa 6.0.0 + rust-embed 8.13.0 + RFC 9457`（22 模块全量业务路由）；`S4.6` 同步改造 `ng-gateway-ui` 切 `@vben/types/openapi` | **删 5 Web 栈 Fork `third-party/{actix-http,actix-server,h2,http_02,flate2}`** + **`ng-gateway-{compression,contracts,ui-artifact,ui-manifest}`** | 消除最后 2 个第三方反向依赖，**第三方反向依赖正式归零**！随即在 `deny.toml` 激活 `actix-*` 禁令 |
-| **9** | **Stage 4 串行收口 · `S4.7`** | 清退全仓残留 `ByteBudget`/`UC-35`/`Shared`/`Finalizer`（覆盖全部 3 处 `triomphe::Finalizer` + `Arc::into_unique`：`ng-gateway-runtime/src/allocation/mod.rs`、`ng-gateway-sdk/src/allocation/mod.rs:194-296`、`ng-gateway-runtime/src/admission/delegate.rs:142`）+ `maitake_sync::Spinlock`；替换最后残留 `Cancellation` 为 `tokio_util::sync::CancellationToken` + `TaskTracker`；**剩余 Crate 统一翻转为 `edition = "2024"`** + 严格 `[workspace.lints]` + 激活全量 `deny.toml` | **删 `ng-gateway-runtime`、`ng-gateway-plugin-runtime`、`ng-gateway-utils`、`third-party/triomphe`** | Stage 4 M3 Gate 达成：**Fork 29 → 7**（6 协议薄 Fork + 豁免 `dnp3`），**反向依赖 = 0**，全仓 32 Crate + Rust 2024 |
+| **8** | **Stage 3 Track C · `S3.3`** | EtherNet/IP 迁至 `ng-gateway-spi`，同步收编纯 Sans-IO `ng-gateway-protocols/cip`，移除根清单 patch 与旧依赖。 | 删除 `third-party/rust-ethernet-ip` 和 `third-party/rust-ethernet-ip-protocol` | 读写向量、分片和单次控制写回归通过，驱动仅依赖首方 CIP 协议库与公共底座。 |
+| **9** | **Stage 4 Track C · `S4.5`** *(配 `S4.6` UI-First)* | 基于终态 `types`/`storage`/`core` **一次性写对** `ng-gateway-web`：`axum 0.8.9 + axum-extra 0.12.7 + hyper 1.13 + tower-http 0.7.1 + garde 0.23.0 + tower_governor 0.8.0/governor 0.10.4 + utoipa 6.0.0 + rust-embed 8.13.0 + RFC 9457`（22 模块全量业务路由）；`S4.6` 同步改造 `ng-gateway-ui` 切 `@vben/types/openapi` | **删 5 Web 栈 Fork `third-party/{actix-http,actix-server,h2,http_02,flate2}`** + **`ng-gateway-{compression,contracts,ui-artifact,ui-manifest}`** | 消除最后 2 个第三方反向依赖，**第三方反向依赖正式归零**！随即在 `deny.toml` 激活 `actix-*` 禁令 |
+| **10** | **Stage 4 串行收口 · `S4.7`** | 清退全仓残留 `ByteBudget`/`UC-35`/`Shared`/`Finalizer`（覆盖全部 3 处 `triomphe::Finalizer` + `Arc::into_unique`：`ng-gateway-runtime/src/allocation/mod.rs`、`ng-gateway-sdk/src/allocation/mod.rs:194-296`、`ng-gateway-runtime/src/admission/delegate.rs:142`）+ `maitake_sync::Spinlock`；替换最后残留 `Cancellation` 为 `tokio_util::sync::CancellationToken` + `TaskTracker`；**剩余 Crate 统一翻转为 `edition = "2024"`** + 严格 `[workspace.lints]` + 激活全量 `deny.toml` | **删 `ng-gateway-runtime`、`ng-gateway-plugin-runtime`、`ng-gateway-utils`、`third-party/triomphe`** | Stage 4 M3 Gate 达成：**Fork 29 → 5**（4 个协议薄 Fork 加豁免的 `dnp3`），**反向依赖 = 0**，首方 33 个 Crate（含 CIP），Rust 2024 |
 
 **Stage 4 串行收口验收命令（`S4.7` 合并前执行，M3 Gate）**：
    ```bash
@@ -188,8 +191,8 @@ cargo nextest run --locked --profile ci-pr --build-jobs 2 -j 2 \
    ! cargo tree -i http:0.2 && ! cargo tree -i h2:0.3 && \
    # 2. 验证全仓第三方 crate 反向依赖首方 ng-gateway-* 的数量严格为 0
    ! rg -n 'ng-gateway-' third-party/*/Cargo.toml && \
-   # 3. 验证 third-party/ 下仅剩 7 个目录（6 个瘦身协议 Fork + 1 个豁免 dnp3）
-   test "$(find third-party -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" -eq 7 && \
+   # 3. 验证 third-party/ 下仅剩 5 个目录（4 个瘦身协议 Fork + 1 个豁免 dnp3）
+   test "$(find third-party -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" -eq 5 && \
    # 4. 验证全仓零残留 triomphe / maitake_sync / ByteBudget / ng-gateway-runtime
    ! rg -n 'triomphe|maitake_sync|ByteBudget|ByteLease|DataLease|ng_gateway_runtime' crates/ ng-gateway-* drivers/ plugins/ protocols/ 2>/dev/null && \
    # 5. 全工作区编译、Lint、依赖审计与测试验收
@@ -206,13 +209,13 @@ cargo nextest run --locked --profile ci-pr --build-jobs 2 -j 2 \
 - **`S5.3`**：引入 `async_zip 0.0.19`（P1 Support Bundle 流式归档）与 `pcap-file 3.0.0`（P1 Wire Tap PCAPNG 导出）；
 - **`S5.5`**：落地 `gungraun 0.20.2`（L1 确定性指令数 PR 门禁）+ `criterion 0.8.2` + `dhat 0.3.3`（L2 零堆分配硬断言）及 `renovate.json5`。
 
-#### Stage 6（`S6.1` · 6 个协议薄 Fork 到期收口验收）
+#### Stage 6（`S6.1` · 4 个协议薄 Fork 到期收口验收）
 
 ```bash
 # 验证 [patch.crates-io] 中除豁免的 dnp3 外再无任何 third-party 补丁
 test "$(find third-party -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" -eq 1 && \
 test -d third-party/dnp3 && \
-cargo tree --duplicates | grep -E 'async-opcua|pulsar|rust-ethernet-ip' || true && \
+! rg -n 'rust-ethernet-ip|third-party/(pulsar|async-opcua-)' Cargo.toml Cargo.lock && \
 cargo deny check && \
 cargo nextest run --workspace -j 2
 ```
@@ -289,31 +292,21 @@ allow = ["LicenseRef-StepFunc-NonCommercial"]
 
 ---
 
-## 第 2 章：6 个协议 Fork 的精准 PR 剥离与 6 个月退场治理机制
+## 第 2 章：六个协议 Fork 的维护与退场
 
-### 2.1 退场生命周期与强制台账治理机制
+### 2.1 退场策略与补丁台账
 
-`Stage 2` Track A（`S2.3`–`S2.4`）完成协议薄 Fork 瘦身并于 `Stage 4 (S4.7)` 完成全仓收口后，`third-party/` 中除豁免的 `dnp3` 外，**仅允许 6 个真实协议 Fork 短暂存活**，且全部纳入 **180 天强制退场倒计时（`Stage 6 / S6.1` 收口）**。
+[PATCH_MANIFEST.toml](../../../third-party/PATCH_MANIFEST.toml) 使用 `schema_version = 1`。S2.3 登记 Pulsar、两份 EtherNet/IP Fork 和 DNP3。S2.4 再按官方 `0.20.1` 版本核对并补入 `async-opcua-{core,client,server}`。
 
-```mermaid
-stateDiagram-v2
-    [*] --> Stripped: Stage 2 (S2.3–S2.4) 剥离 ByteBudget 并升级上游基线
-    Stripped --> PrSubmitted: 14 天内向上游提交原子 PR 与最小复现测试
-    PrSubmitted --> UpstreamMerged: 上游合入并发布 crates.io 新版
-    PrSubmitted --> SunsetCheck: 满 180 天仍未合入 (Stage 6 S6.1)
-    UpstreamMerged --> Eliminated: 升版 crates.io 并删除 third-party 目录与 patch
-    SunsetCheck --> AdoptedInHouse: EtherNet/IP 收编为 ng-gateway-protocols/cip
-    SunsetCheck --> AdapterFallback: OPC UA / Pulsar 切外层适配或放弃非标特性
-    AdoptedInHouse --> Eliminated
-    AdapterFallback --> Eliminated
-    Eliminated --> [*]
-```
+| 策略 | 范围 | 退场条件 |
+|---|---|---|
+| `upstream-pr` | Pulsar 与 S2.4 的三个 OPC UA 核心包 | 补丁精简后计划在 14 天内按功能提交上游 PR，附最小复现。S4.7 完成后进入 180 天窗口，S6.1 用已发布的上游版本或经验证的替代实现消除本地 patch。 |
+| `adopt-in-house` | 两份 EtherNet/IP Fork | S3.3 随驱动迁移新 SPI 一次收编，删除两份 Fork。无需等待上游发布。 |
+| `commercial-exempt` | `dnp3 1.7.0` | 单独管理 `EX-DNP3-001`。S2.2 已切回 crates.io `sfio-rustls-config 0.4.3`。 |
 
-**4 条硬性瘦身纪律**（`Stage 2` Track A `S2.3`–`S2.4` 验收门禁）：
-1. **零首方依赖**：6 个目录的 `Cargo.toml` 严禁出现任何 `ng-gateway-*` 依赖；
-2. **零内存账本**：删除所有 `ByteBudget`、`ByteLease`、`DecodeScope`、`data_owner`、`working_bytes`、`storage_bytes`、`hashbrown` 私有布局估算代码；
-3. **补丁可审计**：`S2.3` 起在 `third-party/PATCH_MANIFEST.toml` 统一登记每个薄 Fork 的 `upstream_repo`、`upstream_tag`、`pr_urls`、`patch_loc_budget`（单 crate 严控 `<= 250` 行实际逻辑 diff）与 `sunset_date`（`Stage 4 S4.7 收口完成日 + 180 天`）；
-4. **单功能原子 PR**：严禁把多个无关改动打包成一个 PR，确保上游维护者可在 15 分钟内完成 Review。
+每项 `[[crate]]` 记录名称、版本、策略与首方依赖数。协议 Fork 保持 `first_party_deps = 0`，禁止引入应用层内存账本。按 `sunset_stage` 验证退场，不把计划中的 PR 写成已提交或已合入。
+
+`patch_loc_actual` 统计相对同版本 crates.io 原包的生产逻辑变更。将 `src/**/*.rs` 和 `build.rs` 的新增行与删除行相加，排除测试、空行、纯注释和仅含标点的行。文件级增改删独立统计。Pulsar 的 `patch_loc_budget` 为 600 行。S2.4 的三个 OPC UA 核心包各保留 250 行上限。两份计划收编的 EtherNet/IP Fork 按实登记全部既有差异。
 
 ---
 
@@ -324,7 +317,7 @@ stateDiagram-v2
 | Crate | 现网污染体量 → 目标精简 Diff | 保留的精确最小补丁面（与原证据对照） | 上游 PR 拆分计划（目标仓：`FreeOpcUa/async-opcua`） |
 | :--- | :--- | :--- | :--- |
 | **`async-opcua-core`** | 21 改 + 12 增（含脆弱的 `hashbrown 0.15.5` 桶布局代码）→ **~80 行 diff（3 文件）** | 1. **`SecurityMode=None` 空 nonce**：复核 `0.20.1` 的 `SecureChannel::create_random_nonce()`（原 [secure_channel.rs](../../../third-party/async-opcua-core/src/comms/secure_channel.rs#L655)），若上游仍对 `None` 策略返回 32B 非空 nonce，则补 4 行返回 `ByteString::null()` 以兼容 KepServerEX；<br/>2. **Token 续期毫秒单位与整数防溢出**：复核 `token_renewal_deadline`（原 [secure_channel.rs](../../../third-party/async-opcua-core/src/comms/secure_channel.rs#L747)），修正 `RevisedLifetime` 毫秒/秒单位误用并用 `u64` 宽算术计算 75% 续期阈值；<br/>3. **UACP 8 字节头长度预校验**：在 `TcpCodec::decode` 解析完整 8 字节头后立即校验 `message_size <= max_frame_size`，不等 body 即拒收。 | **PR #1**：`fix(core): emit null nonce for SecurityMode=None and fix token renewal ms arithmetic`（附固定时钟单测与 KepServerEX 抓包证据）<br/>**PR #2**：`fix(core): validate UACP 8-byte header size ceiling before reading body` |
-| **`async-opcua-client`** | 33 改 + 30 增（含 `transport/admission/*`、`browser/storage.rs` 重写）→ **~120 行 diff（4 文件）** | 1. **单调绝对控制 deadline**：在 `Session` 底层 `send_with_deadline(req, deadline: Instant)` 贯穿排队与重连阶段（不随重试续期），供南向 `Write`/`Read`/`Call` 共享一个绝对超时边界（原 [PROVENANCE.md](../../../third-party/async-opcua-client/PROVENANCE.md#L13-L25)）；<br/>2. **`ResponseHeader.requestHandle` 强校验**：在 transport 分发响应前校验响应头 `request_handle` 与原请求严格一致，防错乱响应激活错误命名空间。 | **PR #3**：`feat(client): support absolute Instant deadline on service calls and verify ResponseHeader.requestHandle` |
+| **`async-opcua-client`** | 33 改 + 30 增（含 `transport/admission/*`、`browser/storage.rs` 重写）→ **~120 行 diff（4 文件）** | 1. **单调绝对控制 deadline**：在 `Session` 底层 `send_with_deadline(req, deadline: Instant)` 贯穿排队与重连阶段（不随重试续期），供南向 `Write`/`Read`/`Call` 共享一个绝对超时边界（原 [PROVENANCE.md](../../../third-party/async-opcua-client/PROVENANCE.md)）；<br/>2. **`ResponseHeader.requestHandle` 强校验**：在 transport 分发响应前校验响应头 `request_handle` 与原请求严格一致，防错乱响应激活错误命名空间。 | **PR #3**：`feat(client): support absolute Instant deadline on service calls and verify ResponseHeader.requestHandle` |
 | **`async-opcua-server`** | 55 改 + 13 增 → **~35 行 diff（1 文件）** | 1. **保留外部 Endpoint URL**：修改 `Server::run_with(listener)`（原 [server.rs](../../../third-party/async-opcua-server/src/server.rs#L341)），允许通过配置开关 `preserve_advertised_endpoints` 保持运维配置的外部公网/NodePort 端口与主机名，不被 `listener.local_addr().port()` 静默覆写。 | **PR #4**：`feat(server): preserve configured advertised endpoint URLs in Server::run_with` |
 
 **6 个月退场预案（若部分 PR 未在 180 天内合入）**：
@@ -333,50 +326,41 @@ stateDiagram-v2
 
 ---
 
-### 2.3 `pulsar`（`6.9.1`）最小补丁面与 PR 提交流程
+### 2.3 Pulsar 6.9.1 的六项协议补丁
 
-现网 [third-party/pulsar/NG-GATEWAY-PATCHES.md](../../../third-party/pulsar/NG-GATEWAY-PATCHES.md#L1-L103) 长达 103 段，其中 **~80%** 是 `data_owner: Option<Bytes>`、`command_capacity.rs`、`metadata_backing.rs`、`compress/workspace.rs`、`JoinHandle::External` 等微字节计费污染。`Stage 2 (S2.3)` 必须**基于上游 `streamnative/pulsar-rs` `v6.9.1` 干净重拉源码**，仅重新打入以下 **4 项精简补丁（合计 ~220 行 diff）**：
+S2.3 已从 crates.io `pulsar 6.9.1` 原包重建，上游提交为 `4a805ffd0355bf685d8ed9e7228302eace9f5aa2`。保留上游特性集合，生产逻辑差异实测 **595 行**（+417 / −178），预算 **600 行**。详见[补丁说明](../../../third-party/pulsar/NG-GATEWAY-PATCHES.md)和[台账](../../../third-party/PATCH_MANIFEST.toml)。
 
-1. **Exact-Topic 无分区展开构造器（~70 行）**：保留 `ProducerBuilder::build_single_topic`（原 [producer.rs](../../../third-party/pulsar/src/producer.rs#L1707)）与 `ServiceDiscovery::lookup_partitioned_topic_number` 的精确 `-partition-N` 数值后缀校验，阻止网关为单个逻辑主题无界展开数百个物理分区 Producer；
-2. **Raw Snappy 块格式互操作修复（~40 行）**：将压缩/解压缩由上游 `snap::read/write::FrameEncoder` 切换为 `snap::raw::{Encoder, Decoder}`，修复与 Apache Pulsar 4.x Java Broker (`CompressionCodecSnappy`) 的线协议不兼容；
-3. **Receiver EOF 前排空已注册响应（~50 行）**：在 receiver 轮询循环检测到 EOF/传输错误退场前，先将同一轮已解码的 `SendReceipt` 派发给已注册等待者，避免高吞吐断线瞬间误报丢失确认；
-4. **显式 `rustls` AWS-LC Provider + 帧上限校验（~60 行）**：使用 `ClientConfig::builder_with_provider(aws_lc_rs::default_provider())` 消除对全局默认 Provider 的隐式依赖，并保留 `with_max_frame_bytes` 单帧上限校验（默认 8 MiB）。
+| 补丁 | 协议行为 |
+|---|---|
+| 1. 精确主题 | [生产者](../../../third-party/pulsar/src/producer.rs)的 `build_single_topic` 和[消费者](../../../third-party/pulsar/src/consumer/builder.rs)的 `build_exact` 直接查找指定主题的 Broker。精确订阅不再次展开分区。并发构造等待全部结果，首个错误返回前逐个关闭已成功的订阅。[分区识别](../../../third-party/pulsar/src/service_discovery.rs)只接受本地主题名末尾的 `-partition-N`，其中 N 是规范化非负 `i32`。除 `0` 外禁止前导零，带符号或溢出的后缀仍查询元数据。 |
+| 2. 压缩与批次 | Snappy 使用 `snap::raw`。压缩前校验长度可表示为 `u32`，解压前核对 `decompress_len`。[消费引擎](../../../third-party/pulsar/src/consumer/engine.rs)用 `max_frame_bytes` 限制 Snappy、LZ4、Zlib、Zstd 输出及 Zstd 窗口，每批最多 4096 条。Zstd 使用 `bulk::compress`，解码器窗口对数向上取整，仍按精确字节上限逐帧检查。 |
+| 3. 断线回执 | [Receiver](../../../third-party/pulsar/src/connection.rs) 遇到 EOF 或传输错误时，先处理本轮入队的注册，把已解码的 `SendReceipt` 交给对应等待者。 |
+| 4. 连接与帧 | 网关的 `rustls` 分支显式选用 AWS-LC。CONNECT 和 AUTH_RESPONSE 均声明 V17，支持 `CommandAckResponse` 并保留认证刷新协商。握手、SEND_ERROR 和永久重建失败保留错误类型。共享拨号在执行器中完成，等待者取消不会遗留 `Connecting`。[帧上限](../../../third-party/pulsar/src/client.rs)覆盖连接与重连，包含四字节长度前缀。收到长度头后、发包编码前分别检查。网关默认 8 MiB。 |
+| 5. 整条确认 | [`ack_with_response`](../../../third-party/pulsar/src/consumer/mod.rs) 发出带 `request_id` 的 `CommandAck`，核对 `AckResponse` 的消费者和请求标识，并传播 Broker 拒绝。关闭标志阻止重订阅和授信，迟到的订阅须关闭。 |
+| 6. 消息生成 | 两份清单的 `prost`、`prost-derive`、`prost-build` 声明为 `^0.14.4`。[build.rs](../../../third-party/pulsar/build.rs) 只配置重新生成条件、可选的 `protobuf-src` 和标准协议编译。 |
 
-**PR 提交流程与 6 个月到期预案**：
-- 拆分为 3 个独立 PR 发往 `streamnative/pulsar-rs`：① `fix(compression): use raw Snappy blocks matching Apache Pulsar broker`；② `fix(connection): drain pending SendReceipts before retiring receiver on EOF`；③ `feat(producer): add build_single_topic exact-topic constructor and max frame bound`。
-- **到期退场预案**：若 6 个月内 Exact-Topic PR 未合入，北向 `ng-gateway-northward/pulsar` 在调用标准上游 `ProducerBuilder::build()` 前增加一次 `lookup_partitioned_topic_number` 前置检查，超过阈值（如 >32 分区）直接配置报错拒接；同时在构建期若 Raw Snappy 未合入则暂时禁用 Snappy 选项（优先推荐 Zstd/LZ4，工业场景压缩率与 CPU 显著优于 Snappy），**彻底删除 `third-party/pulsar`**。
+[北向插件](../../../ng-gateway-northward/pulsar/Cargo.toml) 使用 `TokioExecutor`，删除自定义执行器、载荷计费、八个配置字段及对两个 runtime 包的直接依赖。保留 SDK 0.7.0 至 S3.5。
 
----
+- [上行](../../../ng-gateway-northward/pulsar/src/producer/mod.rs)保留逻辑主题、物理生产者、主题名总字节和关闭时间上限。单个构造槽跟踪迟到的 Producer。交接前的取消与超时可重试，交接后未收到确认按 `OutcomeUnknown` 处理。标准 `send_non_blocking` 可在重连后重发。遥测按至少一次交付，只有带消息 ID 的回执才确认成功。
+- [下行](../../../ng-gateway-northward/pulsar/src/subscription.rs)沿用 `jq_v1`、`AckPolicy` 与 `FailurePolicy`。例如同一批两条控制命令，第一条注册成功、第二条超时，整条 entry 请求重投。全部成员处理成功才按策略确认。
+- [回查](../../../ng-gateway-northward/pulsar/src/readback.rs) 使用非持久、独占的精确单主题 Consumer，按 `starting_on_message` 定位，校验单条载荷并显式关闭。
 
-### 2.4 `rust-ethernet-ip` + `rust-ethernet-ip-protocol`（`1.2.1`）最小补丁面与收编 `ng-gateway-protocols/cip` 预案
+S6.1 退场前，以[本地协议对端](../../../ng-gateway-northward/pulsar/tests/unit/producer_peer/mod.rs)及[会话回归](../../../ng-gateway-northward/pulsar/tests/unit/session_owner.rs)验证上游版本或替代实现。未经验证的分区二次展开和只在本地入队的 ACK 均不满足退场条件。
 
-#### Stage 2（`S2.3`）最小补丁面与 PR 拆分
+### 2.4 EtherNet/IP 1.2.1 的估算清理与 S3.3 收编
 
-- **立即剥离的过度设计残留**：删除 [write.rs](../../../third-party/rust-ethernet-ip/src/client/write.rs#L67-L79) 中的 `WriteLimits::required_working_bytes` 内存估算公式与 [operation.rs](../../../third-party/rust-ethernet-ip/src/client/operation.rs#L71-L75) 中的 `Operation::storage_bytes()`。
-- **保留并向 `sergiogallegos/rust-ethernet-ip` 提交的 3 个原子 PR**：
-  1. **PR #1 (`rust-ethernet-ip-protocol`)**：`SymbolPage<'a>` 零拷贝借用解析器（[symbol.rs](../../../third-party/rust-ethernet-ip-protocol/src/cip/symbol.rs#L1-L149)），修复上游把 Symbol Object attribute 1/2 响应首字节误当 item-count 前缀的线协议解析 Bug，并严格验证 `instance_id` 单调递增；
-  2. **PR #2 (`rust-ethernet-ip-protocol`)**：显式 `TextEncoding`（`Latin1` / `Utf8` / `Ascii`）与有界 `ValueCodec`（[values.rs](../../../third-party/rust-ethernet-ip-protocol/src/values.rs#L54-L100)），解决 Allen-Bradley PLC 现场非 UTF-8 文本与超长字符串解析风险；
-  3. **PR #3 (`rust-ethernet-ip`)**：`WritePlan::prepare` 单次 CIP 控制写入（[write.rs](../../../third-party/rust-ethernet-ip/src/client/write.rs#L18-L96)），显式区分 `writer_entered: bool` 杜绝盲目重放物理控制写，并支持 `Instant` 绝对 deadline。
+**S2.3 已完成边界清理。** `rust-ethernet-ip` 相对官方 1.2.1 的生产逻辑差异为 **4128 行**。`rust-ethernet-ip-protocol` 的生产逻辑差异为 **318 行**，均为已有差异，本次未改其源码。两个包均采用 `adopt-in-house`。
 
-#### 6 个月到期收编预案：自研薄协议库 `ng-gateway-protocols/cip`（~2,800–3,200 LOC）
+| 删除的跨边界估算 | 保留的约束 |
+|---|---|
+| [写入](../../../third-party/rust-ethernet-ip/src/client/write.rs)的 `WriteLimits::required_working_bytes`、`working_bytes` 字段及 `WritePlan::failure_storage_bytes` | `WriteLimits.value_bytes` 限制真实载荷，单包 CIP 写上限为 494 B。 |
+| [操作](../../../third-party/rust-ethernet-ip/src/client/operation.rs)的 `Operation::storage_bytes` | 取消、截止时间和单次控制写的结果语义。 |
+| [模型](../../../third-party/rust-ethernet-ip/src/client/schema.rs)的 `SchemaLimits::storage_bytes` | 建连时调用 `schema_limits.validate()?`，保留内部模型缓存与防护。 |
+| [批读](../../../third-party/rust-ethernet-ip/src/client/batch_exec.rs)的 `EipClient::typed_read_storage_bytes` | [驱动](../../../ng-gateway-southward/ethernet-ip/src/collect/mod.rs)按物理目标及并行响应上限估算，每个并发目标包括两份最多 255 个 16 位字的附加状态。对 `0x00A0` 不透明 UDT 的混合别名仅保留一份二进制，文本投影返回类型不匹配。 |
 
-由于 `rust-ethernet-ip` 仓库捆绑了大量 C#/Python FFI 壳与非网关场景代码（总计 24,035 LOC），若上述 3 个 PR 在 **180 天内未能合入并发布 crates.io**，则立即触发 **收编预案**：比照 `ng-gateway-protocols/{s7,mc,iec104}` 的 Sans-IO 范式，在主仓新建精简纯 Rust 协议库 **`ng-gateway-protocols/cip`**，彻底删除两个外部 Fork：
+SDK 0.7.0 的 `preparation_bytes` 和 `retained_bytes` 按连接数、双份元数据上限与主机名长度计算。[控制写](../../../ng-gateway-southward/ethernet-ip/src/control.rs)按输入、值及响应上限计算。保留 `max_pending_bytes`，算术溢出时拒绝请求。
 
-```text
-ng-gateway-protocols/cip/          (~2,800 - 3,200 LOC, 零 FFI 壳, 零外部 Fork)
-├── Cargo.toml                     (仅依赖 bytes, thiserror, num_enum, bitfield-struct)
-└── src/
-    ├── lib.rs                     # 公开 Sans-IO 帧与会话 API
-    ├── enip.rs        (~350 LOC)  # EtherNet/IP 24B Encapsulation Header + RegisterSession/SendRRData/SendUnitData
-    ├── path.rs        (~400 LOC)  # CIP EPATH 编码器（ANSI Extended Symbolic Segment / Logical Segment / Port Segment）
-    ├── service.rs     (~550 LOC)  # Logix CIP Service 0x4C ReadTag / 0x4D WriteTag / 0x52 ReadTagFrag / 0x53 WriteTagFrag / 0x0A MultiService / 0x55 GetInstanceAttributeList
-    ├── symbol.rs      (~250 LOC)  # 零拷贝 SymbolPage<'a> 枚举与模板读取（直接承接已验证的符号协议逻辑）
-    ├── value.rs       (~650 LOC)  # 原子 CIP 类型 + Logix STRING / UDT + 显式 TextEncoding (Latin1/UTF-8/ASCII)
-    ├── write_plan.rs  (~350 LOC)  # WritePlan 单次写状态机（严格区分 writer_entered，防工业控制重放）
-    └── planner.rs     (~450 LOC)  # 类似 S7/MC 的 MultiService (0x0A) 批量合并读规划器（大幅提升采集吞吐）
-```
-
-> **收编收益**：不仅清零 24,035 行外部 Fork，还能引入网关专属的 **CIP `Multiple Service Packet (0x0A)` 合并读规划器**，使 ControlLogix/CompactLogix 多点位轮询吞吐提升 4x–8x，同时与现有 6 大自研 Sans-IO 协议栈保持 100% 架构统一。
+**S3.3 在迁移 SPI 时一次完成收编。** 纯 Sans-IO `ng-gateway-protocols/cip` 承接 EtherNet/IP 封装帧、CIP 路径与服务、[符号页](../../../third-party/rust-ethernet-ip-protocol/src/cip/symbol.rs)、[值与文本编码](../../../third-party/rust-ethernet-ip-protocol/src/values.rs)、分片、批读规划和单次写计划。网络 I/O、连接池和取消仍归驱动。迁移全部调用方，复验读写向量、单 Tag 错误隔离及控制写不盲重放，然后在同一会话删除两个目录、根清单 patch 与锁文件中的旧依赖。
 
 ---
 
@@ -397,7 +381,7 @@ ng-gateway-protocols/cip/          (~2,800 - 3,200 LOC, 零 FFI 壳, 零外部 F
 | 9 | [network/platform/bus/*](../../../ng-gateway-core/src/network/platform/bus/frame.rs#L1-L108) + [settings_reply.rs](../../../ng-gateway-core/src/network/platform/settings_reply.rs#L1-L140) | 1,935 *(拆 `ng-netd` 共减 ~16.5k)* | **`zbus 6.0.0`** 原生 `#[proxy]` | `MIT` | **-85%** | **Stage 2 (`S2.8` 新建)** / **Stage 4 (`S4.4` 删旧)** |
 | 10 | [ng-gateway-utils/src/zip_stream](../../../ng-gateway-utils/src/zip_stream/mod.rs#L1-L180) + 整个 `ng-gateway-utils` | 1,100 | **`async_zip 0.0.19`**（供 Support Bundle 流式压缩） | `MIT` | **-90%** (~100 行流式归档) | **Stage 4 (`S4.7` 删旧)** → **Stage 5 (`S5.3` 接入)** |
 | 11 | [persistence/installation/](../../../ng-gateway-repository/src/persistence/installation/mod.rs#L1-L60)（28 文件手写 DDL） | ~2,700 | **`sea-orm-migration 2.0.4`** + 上游 `sea-orm 2.0.4` + SQLite WAL | `MIT OR Apache-2.0` | **-75%** | **Stage 3 (`S3.1`)** |
-| 12 | [ng-gateway-xtask](../../../ng-gateway-xtask/src/main.rs#L1-L160)（173,563 行，含 4,443 行 TS 契约链） | ~148,000 | `cargo-deny 0.22.3` + `cargo-nextest 0.9.154` + `cargo-machete 0.10.1` + `cargo-semver-checks 0.52.0` + `sccache 0.16.0` + `clippy.toml` | `MIT OR Apache-2.0` / `Apache-2.0` | **-85%** | **Stage 0 (`S0.1`) → Stage 1 (`S1.1`) → Stage 4 (`S4.7`)** |
+| 12 | [ng-gateway-xtask](../../../ng-gateway-xtask/src/main.rs)（173,563 行，含 4,443 行 TS 契约链） | ~148,000 | `cargo-deny 0.22.3` + `cargo-nextest 0.9.154` + `cargo-machete 0.10.1` + `cargo-semver-checks 0.52.0` + `sccache 0.16.0` + `clippy.toml` | `MIT OR Apache-2.0` / `Apache-2.0` | **-85%** | **Stage 0 (`S0.1`) → Stage 1 (`S1.1`) → Stage 4 (`S4.7`)** |
 | 13 | 新增：工业协议 Wire Tap 抓包导出 | 新增基建 | **`pcap-file 3.0.0`**（输出标准 PCAPNG） | `MIT` | 零重复造轮子 | **Stage 5 (`S5.3`)** |
 | 14 | [thingsboard/src/protocol_store/](../../../ng-gateway-northward/thingsboard/src/protocol_store/journal.rs#L1-L160)（2,052 行分块 JSON Journal） | ~1,850 | **极简二进制原子快照**（`tmp` + CRC32 + `fsync` + `rename`，**明确不引入 `redb`/`fjall`**） | 首方（零新依赖） | **-90%** (~150 行) | **Stage 3 (`S3.2` 落盘 → `S3.5` 接入)** |
 | 15 | 旧 35k C-ABI FFI 插件宿主（`ng-gateway-native`）→ 独立进程插件 SDK | ~35,000 | **`tonic 0.14.11`** + **`tonic-prost 0.14`** + **`prost 0.14.4`** | `MIT` / `Apache-2.0` | 进程隔离 + 零 ABI 脆弱 | **Stage 4 (`S4.4` 删旧)** → **Stage 5 (`S5.1`–`S5.2`)** |
@@ -1428,7 +1412,7 @@ ng-gateway-protocols/cip/          (~2,800 - 3,200 LOC, 零 FFI 壳, 零外部 F
 
 | # | 核心自研护城河资产 | 精准源码位置 | 代码规模 | 不可替代的硬核工程价值 | 本轮重构动作（仅精简/增效） |
 |---:|---|---|---:|---|---|
-| 1 | **6 个纯 Rust Sans-IO 工业协议栈**（`iec61850`、`iec104`、`s7`、`mc`、`dlt645`、`cjt188`） | [protocols/iec61850](../../../ng-gateway-protocols/iec61850/src/ber.rs#L1-L160)、[iec104](../../../ng-gateway-protocols/iec104/src/frame.rs#L1-L35)、[s7](../../../ng-gateway-protocols/s7/src/pdu.rs#L1-L35)、[mc](../../../ng-gateway-protocols/mc/src/frame.rs#L1-L35)、[dlt645](../../../ng-gateway-protocols/dlt645/src/frame.rs#L1-L35)、[cjt188](../../../ng-gateway-protocols/cjt188/src/frame.rs#L1-L35) | **83,468 LOC** | ① IEC 61850 覆盖 ISO 全七层 + MMS + GOOSE + SCL 语义编译，C 库 `libiec61850` 为 GPLv3 具传染性，且自研 890 行有界 ASN.1 BER 支持不定长编码与老旧 IED 容错（**绝不能换 `der`/`rasn`**）；② S7/MC 内置工业多点位合并读 `planner`；③ DL/T 645 与 CJ/T 188 国标在 crates.io 基本空白。 | **坚决保留！** 仅向其余 5 个协议栈推广 `num_enum 0.7.6` + `bitfield-struct 0.13.0`（消灭 ~600–800 行手写位掩码样板），并随 `Stage 6 (S6.1)` 按需扩容第 7 个协议栈 `ng-gateway-protocols/cip`。 |
+| 1 | **6 个纯 Rust Sans-IO 工业协议栈**（`iec61850`、`iec104`、`s7`、`mc`、`dlt645`、`cjt188`） | [protocols/iec61850](../../../ng-gateway-protocols/iec61850/src/ber.rs#L1-L160)、[iec104](../../../ng-gateway-protocols/iec104/src/frame.rs#L1-L35)、[s7](../../../ng-gateway-protocols/s7/src/pdu.rs#L1-L35)、[mc](../../../ng-gateway-protocols/mc/src/frame.rs#L1-L35)、[dlt645](../../../ng-gateway-protocols/dlt645/src/frame.rs#L1-L35)、[cjt188](../../../ng-gateway-protocols/cjt188/src/frame.rs#L1-L35) | **83,468 LOC** | ① IEC 61850 覆盖 ISO 全七层 + MMS + GOOSE + SCL 语义编译，C 库 `libiec61850` 为 GPLv3 具传染性，且自研 890 行有界 ASN.1 BER 支持不定长编码与老旧 IED 容错（**绝不能换 `der`/`rasn`**）；② S7/MC 内置工业多点位合并读 `planner`；③ DL/T 645 与 CJ/T 188 国标在 crates.io 基本空白。 | **坚决保留！** 仅向其余 5 个协议栈推广 `num_enum 0.7.6` + `bitfield-struct 0.13.0`（消灭 ~600–800 行手写位掩码样板），并在 `S3.3` 收编第 7 个协议栈 `ng-gateway-protocols/cip`。 |
 | 2 | **无锁内存 RBAC（`ArcSwapOption<PolicySnapshot>`）** | [ng-gateway-core/src/auth/policy.rs](../../../ng-gateway-core/src/auth/policy.rs#L24-L180)、[auth/mod.rs](../../../ng-gateway-core/src/auth/mod.rs#L123) | ~500 → **~220 LOC** | 不可变快照 + `ArcSwap` 为 HTTP/WebSocket 鉴权热路径提供纳秒级无锁只读，附带 `effective_projection` 缓存键。对比 `casbin-rs 2.9`（每次 `enforce` 走异步 `RwLock` + Rhai 动态脚本求值），自研方案在延迟、体积和复杂度上全面碾压。 | 仅剔除 `PolicyQuota` / `charged_bytes` 配额代码，将底层表名从历史 `casbin` 规范重命名为 `role_permissions`。 |
 | 3 | **北向零分配流式 JSON 编码器（`BorrowedWireEnvelope`）** | [ng-gateway-northward-codec/src/codec/mod.rs](../../../ng-gateway-northward-codec/src/codec/mod.rs#L1-L140) | ~617 LOC | 直接借用 `DeliveryView<'_>` 实现自定义 `serde::Serialize` 流式写入 `impl Write`，全程零 `serde_json::Value` DOM 树构造、零 `#[serde(flatten)]` 临时缓冲；且底层 `serde_json` 已自带 `itoa`/`ryu`、零 `unsafe`、跨低端 ARMv7/Atom 工控机 100% 稳定（优于强依赖 AVX2/NEON 的 `sonic-rs` 和需 `&mut [u8]` 的 `simd-json`）。 | **原样保留**，作为北向高频遥测（含未来轻量标量 JSON 模式与 MQTT v5）的核心编码器。 |
 | 4 | **精确工程量变换与控制逆变换引擎（`ValueCodec` / `IntegerTransform`）** | [ng-gateway-sdk/src/southward/codec.rs](../../../ng-gateway-sdk/src/southward/codec.rs#L13-L120)、[ng-gateway-sdk/src/transform.rs](../../../ng-gateway-sdk/src/transform.rs#L43-L115) | ~595 LOC | 工业控制下行核心安全防线：`IntegerTransform` 通过 `i128` 精确有理数 GCD 求解整数仿射逆变换，要求余数为 0 才允许下发；浮点转整数路径执行反向重投影与邻点歧义检验（`integer_after_transform`），杜绝浮点舍入误差导致的 PLC 误动作。任何通用类型转换库均不具备此工业安全语义。 | **坚决保留**，保持 100% 单元测试覆盖率。 |
@@ -1445,12 +1429,12 @@ ng-gateway-protocols/cip/          (~2,800 - 3,200 LOC, 零 FFI 壳, 零外部 F
 
 ### 5.1 全新根 `Cargo.toml` 目标结构样板（Stage 6 终态参考）
 
-经过 29 个 Fork 清零（仅留豁免 `dnp3`）与首方基础设施大收敛后（`Stage 0 S0.1` 率先切 `resolver = "3"` + `panic = "unwind"`，`Stage 2` 起新建 Crate 直上 2024，`Stage 4 S4.7` 完成全仓 `edition = "2024"` 翻转与严格 Lint 收口），根 [Cargo.toml](../../../Cargo.toml#L1-L701) 彻底消除旧 `[patch.crates-io]` 泥潭，启用原生 `[workspace.lints]` 取代 2.4 万行 `xtask` AST 规则引擎：
+原有 29 个 Fork 清退 28 个（仅留豁免 `dnp3`）与首方基础设施大收敛后（`Stage 0 S0.1` 率先切 `resolver = "3"` + `panic = "unwind"`，`Stage 2` 起新建 Crate 直上 2024，`Stage 4 S4.7` 完成全仓 `edition = "2024"` 翻转与严格 Lint 收口），根 [Cargo.toml](../../../Cargo.toml) 彻底消除旧 `[patch.crates-io]` 泥潭，启用原生 `[workspace.lints]` 取代 2.4 万行 `xtask` AST 规则引擎：
 
 ```toml
 [workspace]
 resolver = "3"
-# Aligned 1:1 with Document 01 32-Crate Workspace (12 core + 6 protocols + 10 drivers + 4 plugins)
+# Document 01 baseline plus CIP at S3.3 (12 core + 7 protocols + 10 drivers + 4 plugins)
 members = [
     # 12 Core Platform / Application / Tool Crates
     "crates/ng-gateway-types",
@@ -1465,13 +1449,14 @@ members = [
     "crates/ng-netd",
     "crates/ng-iec61850-lint",
     "crates/ng-gateway-xtask",
-    # 6 Pure Sans-IO Industrial Protocol Stacks (Core Moat, publish = false)
+    # 7 Pure Sans-IO Industrial Protocol Stacks (Core Moat, publish = false)
     "protocols/ng-proto-iec61850",
     "protocols/ng-proto-iec104",
     "protocols/ng-proto-s7",
     "protocols/ng-proto-mc",
     "protocols/ng-proto-dlt645",
     "protocols/ng-proto-cjt188",
+    "protocols/ng-proto-cip", # S3.3 过渡期先建于 ng-gateway-protocols/cip
     # 10 Built-in Statically Linked Southward Drivers & 4 Northward Plugins (feature-gated)
     "drivers/*",
     "plugins/*",
@@ -1580,7 +1565,7 @@ async-opcua-types = "0.20.1"
 async-opcua-nodes = "0.20.1"
 rumqttc-v5-next = { version = "0.35.0", features = ["use-rustls"] }
 rdkafka = "0.40.0"
-pulsar = "6.9.1"
+pulsar = { version = "6.9.1", default-features = false, features = ["tokio-rustls-runtime-aws-lc-rs", "compression"] }
 bitfield-struct = "0.13.0"
 num_enum = { version = "0.7.6", default-features = false }
 
@@ -1609,10 +1594,10 @@ dhat = "0.3.3"
    - 严禁向第三方库内部注入业务配额、全局状态或非公开容器布局假设（如 `hashbrown` 桶计算、`ArcInner` 内存偏移）。需要控制取消、超时或限流时，仅允许通过标准库/Tokio 原语（`Instant`、`CancellationToken`、有界通道、最大帧长 `usize`）在边界接口注入。
 3. **前提三：最小补丁面与可上游化证明（Upstream-First Gate）**
    - 申请新增 Fork 前，必须书面证明**无法通过外层 Wrapper / Trait 扩展 / 拦截中间件解决**；
-   - 实际功能性 diff 严格控制在 **`<= 300` 行**以内（不含单测）；
-   - 在本仓提交 PR 之前，**必须已向上游开源仓库提交对应 Issue 与干净可编译的 PR**，并将真实上游 PR URL 写入 `third-party/REGISTRY.toml`。
+   - 新增 Fork 的生产逻辑差异上限为 300 行。S2.3 现有三个协议包适用 §2.1 的独立预算与收编策略。
+   - 在本仓提交 PR 之前，**必须已向上游开源仓库提交对应 Issue 与干净可编译的 PR**，并将真实上游 PR URL 写入 `third-party/PATCH_MANIFEST.toml`。
 4. **前提四：强制日落退场条款（180-Day Sunset Clause）**
-   - 每个临时 Fork 必须在 `third-party/REGISTRY.toml` 登记强制字段：`crate`、`upstream_version`、`pr_urls`、`owner`、`created_at`、`sunset_date`（默认 `created_at + 180d`，单次最长不可超 180 天）及 `fallback_plan`（到期未合入时的自研收编或替换预案）；
+   - 新增的临时 Fork 在 `third-party/PATCH_MANIFEST.toml` 的 `[[crate]]` 下登记 `name`、`upstream_version`、`pr_urls`、`owner`、`created_at`、`sunset_date`（默认 `created_at + 180d`，单次最长不可超 180 天）及 `fallback_plan`（到期未合入时的自研收编或替换预案）；
    - 超过 `sunset_date` 的条目将由 CI 自动标红阻断合并，必须执行退场删除或由首席架构师在评审会议上签字批准一次性延期（最多 90 天）并启动 `fallback_plan`。
 
 ---
@@ -1702,7 +1687,9 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
 ```
 
-#### CI 供应链自动门禁脚本（单命令集成至 GitHub Actions）
+#### 目标 CI 供应链门禁示例
+
+以下是后续设计。S2.3 的实际门禁以 [ci-pr.yml](../../../.github/workflows/ci-pr.yml) 为准。
 
 ```bash
 #!/usr/bin/env bash
@@ -1727,24 +1714,20 @@ if awk '/^\[patch\.crates-io\]/{flag=1;next}/^\[/{flag=0}flag' Cargo.toml | grep
   exit 1
 fi
 
-# 5. Sunset date enforcement on third-party/REGISTRY.toml (if present)
-if [ -f third-party/REGISTRY.toml ]; then
-  TODAY="$(date -u +%Y-%m-%d)"
-  python3 - "$TODAY" <<'PY'
-import sys, tomllib
-today = sys.argv[1]
-with open("third-party/REGISTRY.toml", "rb") as f:
+# 5. Check patch budgets and any explicit sunset dates.
+python3 - <<'PY'
+from datetime import datetime, timezone
+import tomllib
+
+with open("third-party/PATCH_MANIFEST.toml", "rb") as f:
     data = tomllib.load(f)
-expired = [
-    entry["crate"]
-    for entry in data.get("fork", [])
-    if not entry.get("exempt", False) and entry["sunset_date"] < today
-]
-if expired:
-    print(f"ERROR: Expired third-party forks past sunset_date ({today}): {expired}", file=sys.stderr)
-    sys.exit(1)
+today = datetime.now(timezone.utc).date().isoformat()
+for entry in data["crate"]:
+    if "patch_loc_budget" in entry and entry["patch_loc_actual"] > entry["patch_loc_budget"]:
+        raise SystemExit(f"Patch budget exceeded: {entry['name']}")
+    if "sunset_date" in entry and str(entry["sunset_date"]) < today:
+        raise SystemExit(f"Expired fork: {entry['name']}")
 PY
-fi
 ```
 
 ---
@@ -1756,8 +1739,8 @@ fi
 | **基线现状 (`main`)** | **29** | **1,428,961** | **11 (+1 间接)** | `http 0.2+1.4`、`h2 0.3+0.4` | 冻结密码库、148k 冗余 xtask、高维护税 |
 | **Stage 0 (`S0.1`) 结束** | **29** (0) | **1,428,961** | 11 (+1 间接) | `http 0.2+1.4`、`h2 0.3+0.4` | 双仓 `refactor/v1`、过渡 `ci-pr.yml` + Stage 0 `deny.toml`（显式白名单豁免 `dnp3`）、`resolver = "3"` + `panic = "unwind"` |
 | **Stage 1 (`S1.1`–`S1.3` · M1 Gate)** | **26** (-3) | **1,393,694** | 11 (+1 间接) | `http 0.2+1.4`、`h2 0.3+0.4` | 删 97% `xtask` + 清 `ng_measurement` + 解 `=` 锁死；`S1.3` 删 `aws-lc-rs`/`pkcs5`/`scrypt` 回归 `aws-lc-rs >= 1.20.0`、运行期拒用 `Basic128Rsa15` 和 `Basic256` |
-| **Stage 2 (`S2.1`–`S2.5` + Track B `S2.6`–`S2.9`)** | **16** (-10) | **~352,600** *(删 1,022,233 行 + 6 协议薄 Fork 剥 `ByteBudget`)* | **3** *(仅剩 `sqlx-sqlite`、`actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | Track A：`jaq-core 3.2.0`、方案 B 已切回 crates.io `sfio-rustls-config 0.4.3`、`PATCH_MANIFEST.toml`、`async-opcua 0.20.1`（删 7 外围 Fork）、`tokio 1.55.1`（最小特性）；Track B 并行建成 `types`/`macros`/`spi`/`ng-netd`（`zbus 6.0`）/`ng-iec61850-lint` |
-| **Stage 3 (`S3.1`–`S3.5` · M2 Gate)** | **13** (-3) | **~256,800** | **2** *(仅剩 `actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | `S3.1` 一次性写对 `sea-orm 2.0.4` + `sea-orm-migration 2.0.4` + `argon2 0.6.0`（删 3 DB Fork）；`S3.2` `prometheus-client 0.26.0` + `mqtt_checkpoint.bin` 原子快照 |
-| **Stage 4 (`S4.5` + `S4.7` · M3 Gate)** | **7** (-6) | **~156,000** *(6 薄协议 Fork 基线 + <750 行 diff + 豁免 `dnp3`)* | **0** | **彻底清零（单一 `http 1.x` + `h2 0.4`）** | `S4.5` 一次性写对 `axum 0.8.9`/`hyper 1.13`/`garde 0.23.0`/`tower_governor 0.8.0`/`governor 0.10.4`/`utoipa 6.0.0`/`rust-embed 8.13.0`（删 5 Web 栈 Fork）；`S4.7` 解散 `ng-gateway-runtime`/`plugin-runtime`/`utils` + `triomphe` + `maitake_sync::Spinlock` + `ByteBudget`，全仓翻转 `edition = "2024"` + 全量 `deny.toml` |
-| **Stage 5 (`S5.1`–`S5.5`)** | **7** (0) | **~156,000** | **0** | **彻底清零** | `S5.1`–`S5.2` `tonic 0.14.11` + `tonic-prost 0.14`；`S5.3` `async_zip 0.0.19` + `pcap-file 3.0.0`；`S5.5` `gungraun 0.20.2` / `criterion 0.8.2` / `dhat 0.3.3` + `renovate.json5` |
-| **Stage 6 (`S6.1` · M4 Gate / 6 个月窗口)** | **1** (-6，仅豁免 `dnp3`) | **51,817** *(商业授权豁免独立管理)* | **0** | **彻底清零** | 6 个协议薄 Fork 经上游 PR 合入或到期收编 `ng-gateway-protocols/cip` 彻底退场，供应链零技术债 |
+| **Stage 2 (`S2.1`–`S2.5` + Track B `S2.6`–`S2.9`)** | **16** (-10) | S2.5 完成后复测 | **3** *(仅剩 `sqlx-sqlite`、`actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | Track A：`jaq-core 3.2.0`、方案 B 已切回 crates.io `sfio-rustls-config 0.4.3`、`PATCH_MANIFEST.toml`、`async-opcua 0.20.1`（删 7 外围 Fork）、`tokio 1.55.1`（最小特性）；Track B 并行建成 `types`/`macros`/`spi`/`ng-netd`（`zbus 6.0`）/`ng-iec61850-lint` |
+| **Stage 3 (`S3.1`–`S3.5` · M2 Gate)** | **11** (-5) | S3.3 删除两份 EtherNet/IP Fork 后复测 | **2** *(仅剩 `actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | `S3.1` 一次性写对 `sea-orm 2.0.4` + `sea-orm-migration 2.0.4` + `argon2 0.6.0`（删 3 DB Fork）；`S3.2` `prometheus-client 0.26.0` + `mqtt_checkpoint.bin` 原子快照。S3.3 收编 CIP。 |
+| **Stage 4 (`S4.5` + `S4.7` · M3 Gate)** | **5** (-6) | 4 个协议薄 Fork 及豁免包，按实际版本复测 | **0** | **彻底清零（单一 `http 1.x` + `h2 0.4`）** | `S4.5` 一次性写对 `axum 0.8.9`/`hyper 1.13`/`garde 0.23.0`/`tower_governor 0.8.0`/`governor 0.10.4`/`utoipa 6.0.0`/`rust-embed 8.13.0`（删 5 Web 栈 Fork）；`S4.7` 解散 `ng-gateway-runtime`/`plugin-runtime`/`utils` + `triomphe` + `maitake_sync::Spinlock` + `ByteBudget`，全仓翻转 `edition = "2024"` + 全量 `deny.toml` |
+| **Stage 5 (`S5.1`–`S5.5`)** | **5** (0) | 同 Stage 4 | **0** | **彻底清零** | `S5.1`–`S5.2` `tonic 0.14.11` + `tonic-prost 0.14`；`S5.3` `async_zip 0.0.19` + `pcap-file 3.0.0`；`S5.5` `gungraun 0.20.2` / `criterion 0.8.2` / `dhat 0.3.3` + `renovate.json5` |
+| **Stage 6 (`S6.1` · M4 Gate / 6 个月窗口)** | **1** (-4，仅豁免 `dnp3`) | **51,817** *(商业授权豁免独立管理)* | **0** | **彻底清零** | Pulsar 和 OPC UA 三核心包共 4 个薄 Fork 退场。CIP 已在 S3.3 收编。 |

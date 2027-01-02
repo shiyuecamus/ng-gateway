@@ -162,11 +162,28 @@ extern crate serde;
 
 #[cfg(all(feature = "tokio-rustls-runtime-aws-lc-rs", feature = "tokio-runtime"))]
 compile_error!("You have selected both features \"tokio-rustls-runtime-aws-lc-rs\" and \"tokio-runtime\" which are exclusive, please choose one of them");
+#[cfg(all(feature = "tokio-rustls-runtime-ring", feature = "tokio-runtime"))]
+compile_error!("You have selected both features \"tokio-rustls-runtime-ring\" and \"tokio-runtime\" which are exclusive, please choose one of them");
+#[cfg(all(
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+compile_error!("You have selected both features \"tokio-rustls-runtime-aws-lc-rs\" and \"tokio-rustls-runtime-ring\" which are exclusive, please choose one of them");
 #[cfg(all(
     feature = "async-std-rustls-runtime-aws-lc-rs",
     feature = "async-std-runtime"
 ))]
 compile_error!("You have selected both features \"async-std-rustls-runtime-aws-lc-rs\" and \"async-std-runtime\" which are exclusive, please choose one of them");
+#[cfg(all(
+    feature = "async-std-rustls-runtime-ring",
+    feature = "async-std-runtime"
+))]
+compile_error!("You have selected both features \"async-std-rustls-runtime-ring\" and \"async-std-runtime\" which are exclusive, please choose one of them");
+#[cfg(all(
+    feature = "async-std-rustls-runtime-aws-lc-rs",
+    feature = "async-std-rustls-runtime-ring"
+))]
+compile_error!("You have selected both features \"async-std-rustls-runtime-aws-lc-rs\" and \"async-std-rustls-runtime-ring\" which are exclusive, please choose one of them");
 
 #[cfg(feature = "admin-api")]
 pub use admin::AdminClient;
@@ -175,15 +192,20 @@ pub use connection::Authentication;
 pub use connection_manager::{
     BrokerAddress, ConnectionRetryOptions, OperationRetryOptions, TlsOptions,
 };
-pub use consumer::{Consumer, ConsumerBuilder, ConsumerMessageLimits, ConsumerOptions};
+pub use consumer::{Consumer, ConsumerBuilder, ConsumerOptions};
 pub use error::Error;
 #[cfg(any(
     feature = "async-std-runtime",
     feature = "async-std-rustls-runtime-aws-lc-rs",
+    feature = "async-std-rustls-runtime-ring"
 ))]
 pub use executor::AsyncStdExecutor;
 pub use executor::Executor;
-#[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
 pub use executor::TokioExecutor;
 pub use message::{
     proto::{self, command_subscribe::SubType, CommandSendReceipt},
@@ -201,12 +223,9 @@ mod connection_manager;
 pub mod consumer;
 pub mod error;
 pub mod executor;
-mod frame_codec;
 pub mod message;
 pub mod producer;
 pub mod reader;
-mod request_limits;
-pub use request_limits::RequestLimits;
 mod retry_op;
 pub mod routing_policy;
 mod service_discovery;
@@ -215,7 +234,9 @@ mod test_utils;
 #[cfg(all(
     any(
         feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring",
         feature = "async-std-rustls-runtime-aws-lc-rs",
+        feature = "async-std-rustls-runtime-ring"
     ),
     not(any(feature = "tokio-runtime", feature = "async-std-runtime"))
 ))]
@@ -234,11 +255,19 @@ mod tests {
     use futures::{future::try_join_all, StreamExt};
     use log::{Metadata, Record};
     use serde_json::Value;
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     use tokio::time::timeout;
 
     use super::*;
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     use crate::{
         client::SerializeMessage,
         consumer::{InitialPosition, Message},
@@ -301,7 +330,11 @@ mod tests {
     pub static TEST_LOGGER: SimpleLogger = SimpleLogger { tag: "" };
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn round_trip() {
         let pulsar = test_utils::new_pulsar().await;
 
@@ -362,7 +395,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn unsized_data() {
         let pulsar = test_utils::new_pulsar().await;
         let test_id: u16 = rand::random();
@@ -444,7 +481,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn redelivery() {
         let pulsar = test_utils::new_pulsar().await;
         let topic = format!("test_redelivery_{}", rand::random::<u16>());
@@ -487,7 +528,11 @@ mod tests {
     const EMPTY_VALUES: Vec<String> = vec![];
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn batching() {
         use assert_matches::assert_matches;
 
@@ -612,7 +657,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn flush() {
         let pulsar = test_utils::new_pulsar().await;
         let topic = format!("test_flush_{}", rand::random::<u16>());
@@ -760,7 +809,11 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "admin-api")]
-    #[cfg(any(feature = "tokio-runtime", feature = "tokio-rustls-runtime-aws-lc-rs",))]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn admin_sets_max_unacked_messages_per_consumer() {
         let pulsar = Pulsar::builder("pulsar://127.0.0.1:6650", TokioExecutor)
             .build()

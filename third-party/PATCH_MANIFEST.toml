@@ -1,0 +1,85 @@
+schema_version = 1
+updated_in = "S2.3"
+
+# Compare every file against the published .crate, excluding build output.
+# Count both sides of git diff --no-index --no-renames -U0 for src/**/*.rs and
+# build.rs. Exclude cfg(test) items, blank lines, comments and punctuation-only
+# lines. The Rust totals include tests, formatting, comments and punctuation.
+[[crate]]
+name = "pulsar"
+version = "6.9.1"
+strategy = "upstream-pr"
+upstream_repo = "https://github.com/streamnative/pulsar-rs"
+upstream_rev = "4a805ffd0355bf685d8ed9e7228302eace9f5aa2"
+crate_sha256 = "e764221c5f6dfd98f7456ea8c5c341a88ebfb6f15fc9e2da902f74afca370c6d"
+first_party_deps = 0
+files_added = 1
+files_modified = 15
+files_deleted = 1
+rust_lines_added = 971
+rust_lines_deleted = 228
+logic_added = 417
+logic_deleted = 178
+patch_loc_actual = 595
+patch_loc_budget = 600
+sunset_stage = "S6.1"
+planned_prs = [
+  "Recognize canonical nonnegative i32 partition suffixes and roll back partial exact subscriptions",
+  "Use raw Snappy, encode known-size Zstd frames and bound decoded sizes, windows and batch counts",
+  "Deliver decoded receipts to queued registrations on terminal reads",
+  "Own shared dials, set TLS and frame bounds, advertise V17 ACK receipts and preserve authentication and SEND errors",
+  "Correlate entry ACKs, send redeliveries under backpressure and stop resubscription on close",
+  "Align prost with 0.14.4 and simplify protocol generation",
+]
+fallback_plan = "Qualify an upstream release or a maintained alternative against the same wire and SDK tests before removing the patch. Block retirement if confirmation, bounds or authentication semantics differ."
+
+[[crate]]
+name = "rust-ethernet-ip"
+version = "1.2.1"
+strategy = "adopt-in-house"
+upstream_repo = "https://github.com/sergiogallegos/rust-ethernet-ip"
+upstream_rev = "82d9160d84a0d89398c00b6f24c8d64d54d3370c"
+crate_sha256 = "ea67adbb15cd06a8558d27008e8981faab6dbb1d3715ccc925add4cc6d58226c"
+first_party_deps = 0
+files_added = 6
+files_modified = 12
+files_deleted = 0
+rust_lines_added = 6119
+rust_lines_deleted = 555
+logic_added = 3723
+logic_deleted = 405
+patch_loc_actual = 4128
+replacement_crate = "ng-gateway-protocols/cip"
+sunset_stage = "S3.3"
+rationale = "Adopt the CIP and Logix protocol logic during the SPI migration. Keep transport and cancellation in the driver and retire both forks together to avoid rewriting the driver twice."
+
+[[crate]]
+name = "rust-ethernet-ip-protocol"
+version = "1.2.1"
+strategy = "adopt-in-house"
+upstream_repo = "https://github.com/sergiogallegos/rust-ethernet-ip"
+upstream_rev = "82d9160d84a0d89398c00b6f24c8d64d54d3370c"
+crate_sha256 = "926e29a85603a8f9f67e2e51412b2c7a58242000a243f3e3ded7afa677783d6b"
+first_party_deps = 0
+files_added = 1
+files_modified = 2
+files_deleted = 0
+rust_lines_added = 878
+rust_lines_deleted = 17
+logic_added = 304
+logic_deleted = 14
+patch_loc_actual = 318
+replacement_crate = "ng-gateway-protocols/cip"
+sunset_stage = "S3.3"
+rationale = "Move the symbol page parser and typed value codecs into the same Sans-IO crate. The local package is unchanged in S2.3."
+
+[[crate]]
+name = "dnp3"
+version = "1.7.0"
+strategy = "commercial-exempt"
+license_exemption = "EX-DNP3-001"
+upstream_repo = "https://github.com/stepfunc/dnp3"
+first_party_deps = 0
+notes = "S2.2 switched to sfio-rustls-config 0.4.3 from crates.io."
+
+# S2.4 will register async-opcua-{core,client,server} 0.20.1.

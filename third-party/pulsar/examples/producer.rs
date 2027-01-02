@@ -2,11 +2,10 @@
 extern crate serde;
 use std::env;
 
-#[cfg(feature = "auth-oauth2")]
-use pulsar::authentication::oauth2::OAuth2Authentication;
 use pulsar::{
-    authentication::basic::BasicAuthentication, message::proto, producer, Authentication,
-    Error as PulsarError, Pulsar, SerializeMessage, TokioExecutor,
+    authentication::{basic::BasicAuthentication, oauth2::OAuth2Authentication},
+    message::proto,
+    producer, Authentication, Error as PulsarError, Pulsar, SerializeMessage, TokioExecutor,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -45,19 +44,10 @@ async fn main() -> Result<(), pulsar::Error> {
 
         builder = builder.with_auth(authentication);
     } else if let Ok(oauth2_cfg) = env::var("PULSAR_OAUTH2") {
-        #[cfg(feature = "auth-oauth2")]
-        {
-            let config = serde_json::from_str(&oauth2_cfg)
-                .map_err(|_| PulsarError::Custom("invalid OAuth2 configuration".into()))?;
-            builder = builder.with_auth_provider(OAuth2Authentication::client_credentials(config));
-        }
-        #[cfg(not(feature = "auth-oauth2"))]
-        {
-            drop(oauth2_cfg);
-            return Err(PulsarError::Custom(
-                "PULSAR_OAUTH2 requires the auth-oauth2 feature".into(),
-            ));
-        }
+        builder = builder.with_auth_provider(OAuth2Authentication::client_credentials(
+            serde_json::from_str(oauth2_cfg.as_str())
+                .unwrap_or_else(|_| panic!("invalid oauth2 config [{}]", oauth2_cfg.as_str())),
+        ));
     } else if let (Ok(username), Ok(password)) = (
         env::var("PULSAR_BASIC_USERNAME"),
         env::var("PULSAR_BASIC_PASSWORD"),
@@ -87,14 +77,15 @@ async fn main() -> Result<(), pulsar::Error> {
                 data: "data".to_string(),
             })
             .await?
-            .await?;
+            .await
+            .unwrap();
 
         counter += 1;
         log::info!("{counter} messages");
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
         if counter > 10 {
-            producer.close().await?;
+            producer.close().await.expect("Unable to close connection");
             break;
         }
     }

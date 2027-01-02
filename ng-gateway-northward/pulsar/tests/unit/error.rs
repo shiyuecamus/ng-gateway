@@ -51,8 +51,17 @@ fn payload_repair_and_transient_transport_remain_distinct_from_configuration() {
         DeliveryError::from(NativeFailure::from(encoded)),
         DeliveryError::PayloadRejected(_)
     ));
+    let compressed = Error::Producer(ProducerError::Io(StdErrorKind::InvalidData.into()));
+    let batched = Error::Producer(ProducerError::Batch(Arc::new(compressed)));
+    assert!(matches!(
+        DeliveryError::from(NativeFailure::from(batched)),
+        DeliveryError::PayloadRejected(_)
+    ));
     for error in [
         Error::Connection(ConnectionError::Io(StdErrorKind::ConnectionReset.into())),
+        Error::Producer(ProducerError::Connection(ConnectionError::Io(
+            StdErrorKind::ConnectionReset.into(),
+        ))),
         Error::Authentication(AuthenticationError::Retriable(
             "provider is temporarily unavailable".into(),
         )),

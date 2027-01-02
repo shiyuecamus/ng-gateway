@@ -1,23 +1,14 @@
-//! Pulsar supervised connector implementation.
-//!
-//! This module provides the final-form integration for Pulsar:
-//! - `PulsarConnector`: implements SDK `Connector` and is constructed via `PulsarConnector::new(ctx)`.
-//! - `connect()`: creates a Pulsar client + producer and returns a `PulsarSession`.
-//!
-//! Notes:
-//! - Connection governance (retry/backoff/state publication/handle publish) is handled by SDK
-//!   `SupervisorLoop`.
-//! - `new(ctx)` performs no I/O and starts no tasks. The connector retains native work
-//!   from the start of `connect`, including failed construction; Session shutdown and
-//!   Connector shutdown join that same work scope before a replacement attempt.
+//! The SDK supervisor controls reconnects and publishes the ready session handle.
 
-use super::{
-    attempt::PulsarAttempt,
-    config::PulsarPluginConfig,
+use crate::{
+    attempt::{self, PulsarAttempt},
+    config::{PulsarPluginConfig, SubscriptionLimits},
     handle::PulsarHandle,
-    session::{PulsarSession, PulsarSessionArgs},
+    producer::ProducerCache,
+    readback,
+    session::PulsarSession,
+    subscription::DownlinkSubscription,
 };
-use crate::{config::SubscriptionLimits, readback};
 use bytes::Bytes;
 use ng_gateway_northward_codec::{
     downlink::{DownlinkKind, DownlinkRouteTable},
@@ -26,8 +17,6 @@ use ng_gateway_northward_codec::{
         UplinkEventKind,
     },
 };
-use ng_gateway_plugin_runtime::budget::native_budget;
-use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
     cancellation::Cancellation,
     capability::{Context, Definition, Reply},
@@ -43,8 +32,6 @@ use ng_gateway_sdk::{
         state::{FailureKind, FailurePhase},
     },
 };
-use pulsar::ConsumerMessageLimits;
-
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
@@ -53,10 +40,8 @@ use tokio::sync::{mpsc, Mutex};
 pub struct PulsarConnector {
     installation_root: InstallationRoot,
     config: Arc<PulsarPluginConfig>,
-    /// Original SDK domain, never a numerically equivalent replacement root.
-    allocation_budget: ByteBudget,
-    /// Retain real work even when connection construction fails before Session exists.
-    pub(crate) attempt: Shared<Mutex<Option<Shared<PulsarAttempt>>>>,
+    /// Shutdown can still join the workers if the session's wait is cancelled.
+    attempt: Arc<Mutex<Option<Arc<PulsarAttempt>>>>,
     app_id: i32,
     app_name: String,
     runtime: Arc<dyn NorthwardRuntimeApi>,
@@ -67,6 +52,16 @@ pub struct PulsarConnector {
 }
 
 impl PulsarConnector {
+    async fn retire(slot: &mut Option<Arc<PulsarAttempt>>) -> NorthwardResult<()> {
+        let Some(previous) = slot.as_ref() else {
+            return Ok(());
+        };
+        // Keep the task owner in place if this wait is cancelled.
+        let result = previous.shutdown().await;
+        *slot = None;
+        result
+    }
+
     /// Create the connector from init context (no I/O).
     pub fn from_init(ctx: NorthwardInitContext) -> NorthwardResult<Self> {
         let config = ctx
@@ -90,8 +85,6 @@ impl PulsarConnector {
             ],
             &ctx.allocation_budget,
         )?;
-        let allocation_budget = native_budget(&ctx.allocation_budget)
-            .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
         let uplink = CompiledUplinkPlan::compile(
             ctx.app_id,
             &ctx.app_name,
@@ -133,12 +126,7 @@ impl PulsarConnector {
         Ok(Self {
             installation_root: ctx.installation_root,
             config,
-            attempt: Shared::try_new(&allocation_budget, || Mutex::new(None)).map_err(|error| {
-                NorthwardError::RuntimeError {
-                    reason: format!("Pulsar connector owner admission failed: {error}"),
-                }
-            })?,
-            allocation_budget,
+            attempt: Arc::new(Mutex::new(None)),
             app_id: ctx.app_id,
             app_name: ctx.app_name,
             runtime: ctx.runtime,
@@ -195,69 +183,51 @@ impl Connector for PulsarConnector {
         &self,
         ctx: SessionContext,
     ) -> Result<Self::Session, <Self::Session as Session>::Error> {
-        // Serialize actual lifecycle transactions; a failed predecessor stays in this slot.
         let mut owner = self.attempt.lock().await;
-        if let Some(previous) = owner.as_ref() {
-            previous.shutdown().await?;
-        }
-        let attempt = PulsarAttempt::new(
-            &self.allocation_budget,
+        Self::retire(&mut owner).await?;
+        let cancel = ctx.cancel.child_token();
+        let client = attempt::connect(
             &self.config.connection,
-            ctx.cancel.child_token(),
+            self.installation_root.path(),
+            &cancel,
         )
         .await?;
-        *owner = Some(Shared::clone(&attempt));
-        let pulsar = match attempt
-            .connect(
-                &self.config.connection,
-                &self.config.uplink.producer,
-                self.installation_root.path(),
-            )
-            .await
-        {
-            Ok(client) => client,
-            Err(error) => {
-                if let Err(cleanup) = attempt.shutdown().await {
-                    return Err(NorthwardError::ShutdownIncomplete {
-                        reason: format!("{error}; Pulsar attempt cleanup also failed: {cleanup}"),
-                    });
-                }
-                return Err(error);
-            }
-        };
-
-        // Attempt-scoped bounded queue for send-path side effects.
-        let outbound_capacity = 100usize;
-        let (outbound_tx, outbound_rx) = mpsc::channel(outbound_capacity);
-
-        Ok(PulsarSession::new(PulsarSessionArgs {
-            handle: Arc::new(PulsarHandle::new(
-                Arc::clone(&self.uplink),
+        let limits = SubscriptionLimits::try_from(&self.config.downlink)?;
+        let downlink = self.downlink_routes.as_ref().map(|routes| {
+            DownlinkSubscription::new(
                 self.app_id,
-                self.app_name.clone(),
-                Arc::clone(&self.runtime),
-                outbound_tx,
-                Cancellation::from(&attempt.cancel),
-                self.allocation_budget.clone(),
-            )),
-            pulsar,
+                client.clone(),
+                Arc::clone(routes),
+                self.events_tx.clone(),
+                limits,
+            )
+        });
+        let producer = ProducerCache::new(client, self.config.uplink.producer.clone())?;
+        let attempt = Arc::new(PulsarAttempt::new(cancel));
+        *owner = Some(Arc::clone(&attempt));
+        let (outbound_tx, outbound_rx) = mpsc::channel(100);
+        let handle = Arc::new(PulsarHandle::new(
+            Arc::clone(&self.uplink),
+            self.app_id,
+            self.app_name.clone(),
+            Arc::clone(&self.runtime),
+            outbound_tx,
+            Cancellation::from(&attempt.cancel),
+        ));
+        Ok(PulsarSession::new(
+            handle,
             attempt,
+            producer,
             outbound_rx,
-            downlink_routes: self.downlink_routes.clone(),
-            downlink_limits: ConsumerMessageLimits::try_from(&self.config.downlink)?,
-            subscription_limits: SubscriptionLimits::try_from(&self.config.downlink)?,
-            events_tx: self.events_tx.clone(),
-            retry_policy: self.retry_policy,
-            app_id: self.app_id,
-        }))
+            downlink,
+            self.retry_policy,
+        ))
     }
 
-    /// Drain connector-owned work even when no Session could be constructed.
+    /// Drain the last session even if its supervisor stopped awaiting shutdown.
     async fn shutdown(&self) -> Result<(), NorthwardError> {
-        if let Some(attempt) = self.attempt.lock().await.as_ref() {
-            attempt.shutdown().await?;
-        }
-        Ok(())
+        let mut owner = self.attempt.lock().await;
+        Self::retire(&mut owner).await
     }
 
     fn classify_error(
