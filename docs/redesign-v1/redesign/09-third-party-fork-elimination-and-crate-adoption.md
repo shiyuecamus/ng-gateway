@@ -14,7 +14,7 @@
 
 | 决策项 | 锁定结论 | 工程量化影响 |
 | :--- | :--- | :--- |
-| **`third-party/dnp3`** | **暂维持现状**（客户现场刚需，由用户独立跟进 Step Function I/O 商业授权）；自 **`Stage 0 (S0.1)`** 起在 `deny.toml` 中配置**显式带注释白名单豁免**；**`Stage 2 (S2.2)`** 采用**方案 B**：仅删 `authority_pem` 后切回 crates.io 官方 `sfio-rustls-config = "0.4.0"`（MIT/Apache-2.0，零首方反向依赖）并剥离驱动 `ByteBudget` | 保持 DNP3 现场交付与既有 `outstation`/测试 100% 零中断，同时彻底删除本地 `third-party/sfio-rustls-config` 并切断反向首方依赖链 |
+| **`third-party/dnp3`** | 保留 `dnp3 1.7.0` 的许可豁免，商业授权由项目所有者与 Step Function I/O 单独处理。S2.2 已按方案 B 切回 crates.io `sfio-rustls-config 0.4.3`，由驱动准备 mTLS 配置。 | 已删除本地 sfio Fork，DNP3 无首方依赖。驱动的 `ByteBudget` 与 `Prepared` 契约在 S3.3 随 `ng-gateway-spi` 迁移。 |
 | **OPC UA `Basic128Rsa15` 和 `Basic256`** | 保留名称和 URI 解析，在通道、令牌与签名入口拒用。`None` 端点沿用原有读写授权。 | S1.3 清退三个密码学 Fork，现代安全策略继续使用上游实现。 |
 | **基础设施 & 纯污染 Fork** | 随跨阶段 Leaf-First 破环序列依次退场：**`Stage 2` Track A（`S2.1`–`S2.5`）**与 Track B（`types`/`macros`/`spi`/`ng-netd`/`ng-iec61850-lint`）并行删 10 个外围 Fork（`jmespath`/`sfio-rustls-config`/7 个 `async-opcua-*`/`tokio`）；**`Stage 3 (S3.1)`** 一次性写对 SeaORM 2.0 删 3 个 DB Fork（`sea-orm`/`sqlx-sqlite`/`futures-intrusive`）；**`Stage 4 (S4.5)`** 一次性写对 Axum 0.8 删 5 个 Web 栈 Fork（`actix-http`/`actix-server`/`h2`/`http_02`/`flate2`），并于 **`Stage 4 (S4.7)`** 串行收口解散 `ng-gateway-runtime`、`ng-gateway-plugin-runtime`、`third-party/triomphe` 与 `maitake_sync::Spinlock`，**Stage 2–4 完整撤除 19 个 Fork** | 累计清除 **1,218,834 行**体外代码、终结 `http 0.2`/`h2 0.3` 锁文件分裂、解除全部 11 个直接 + 1 个间接反向依赖 |
 | **6 个有真实协议补丁的 Fork** | `async-opcua-{core,client,server}`、`pulsar`、`rust-ethernet-ip`、`rust-ethernet-ip-protocol`：**`Stage 2 (S2.3–S2.4)`** 剥离 `ByteBudget` 升至最新上游、落盘 `third-party/PATCH_MANIFEST.toml` 并向社区提精简 PR，设 **6 个月退场期限（`Stage 6 / S6.1`）**；若 EtherNet/IP 到期未合入则收编为薄协议库 `ng-gateway-protocols/cip` | 体外维护面从 29 个 142.9 万行压缩至 `Stage 4 (S4.7)` 末的 **7** 个（6 个极薄协议补丁总 diff < 750 行 + 1 个豁免 `dnp3`），`Stage 6 (S6.1)` 收敛至 0 外部 Fork（仅留豁免 `dnp3`） |
@@ -44,7 +44,7 @@ flowchart TD
 
     subgraph S2["Stage 2 Track A (S2.1–S2.5 · 外围 Leaf-First 删 10 Fork，与 Track B types/macros/spi/netd/lint 并行)"]
         S21["S2.1: jmespath -> jaq-core 3.2.0 + jaq-std 3.0.5 + jaq-json 2.0.4\n删 third-party/jmespath"]
-        S22["S2.2: dnp3 方案 B 删 authority_pem 切回 crates.io sfio-rustls-config 0.4.0\n删 third-party/sfio-rustls-config"]
+        S22["S2.2: dnp3 方案 B 切回 crates.io sfio-rustls-config 0.4.3\n删除本地 sfio，驱动注入 mTLS 配置"]
         S23["S2.3: pulsar + rust-ethernet-ip* 剥离 ByteBudget\n落盘 third-party/PATCH_MANIFEST.toml"]
         S24["S2.4: OPC UA 全族升 async-opcua 0.20.1\n删 7 个外围 async-opcua-* + 3 核心薄 Fork 剥离 ByteBudget"]
         S25["S2.5: 替换全仓 9 处 PreparedBlockingTask\n删 third-party/tokio -> crates.io tokio 1.55.1 (最小特性)"]
@@ -88,12 +88,12 @@ flowchart TD
 
 ### 1.2 29 个 `third-party/` Fork 全量退场总表（29/29 全覆盖）
 
-> 下表记录重构基线的 29 个目录及当时的改动数量。S1.3 清退前三个目录后剩余 26 个，S2.1 再清退第 15 项后剩余 25 个。实际依赖以 [根清单](../../../Cargo.toml)、独立包的 Cargo 配置和锁文件为准。
+> 下表记录重构基线的 29 个目录及当时的改动数量。S1.3 清退前三个目录，S2.1 清退第 15 项，S2.2 清退第 14 项后剩余 **24 个**。实际依赖以 [根清单](../../../Cargo.toml)、独立包的 Cargo 配置和锁文件为准。
 
 | # | `third-party/` 目录 / Crate | 原版本 | 现 Rust LOC | 改动/新增文件 | 反向依赖首方 Crate | 退场阶段 / 会话 | 目标上游版本 / 替代库 | 精确调用方剥离步骤 |
 |---:|---|---:|---:|---:|---|---|---|---|
 | 1 | `aws-lc-rs` | 1.18.2 | 32,745 | 5 / 0 | 无 | **Stage 1 (`S1.3`)** | crates.io `aws-lc-rs 1.20.0` 与 `aws-lc-sys 0.48.0` | 移除私有特性、密钥转换、旧签名与证书验证器，更新 [RSA 构造](../../../third-party/async-opcua-crypto/src/rsa_key.rs)、[策略校验](../../../third-party/async-opcua-crypto/src/security_policy.rs) 和南北向调用方。 |
-| 2 | `pkcs5` | 0.7.1 | 1,936 | 6 / 0 | 无 | **Stage 1 (`S1.3`)** | crates.io `pkcs5 0.7.1` | 移除根清单与 [DNP3](../../../third-party/dnp3/Cargo.toml) 的补丁，以及 [sfio](../../../third-party/sfio-rustls-config/Cargo.toml) 的本地路径和补丁。保留 `pkcs8 0.10.2` 所需的 0.7 线。 |
+| 2 | `pkcs5` | 0.7.1 | 1,936 | 6 / 0 | 无 | **Stage 1 (`S1.3`)** | crates.io `pkcs5 0.7.1` | S1.3 移除了根清单和 [DNP3](../../../third-party/dnp3/Cargo.toml) 的补丁，以及本地 sfio Fork 的路径和补丁。当时的 `pkcs8 0.10.2` 使用 0.7 线。 |
 | 3 | `scrypt` | 0.11.0 | 586 | 1 / 0 | 无 | **Stage 1 (`S1.3`)** | crates.io `scrypt 0.11.0` | 随 `pkcs5` 回归官方源，清除目录与根 `exclude` 条目。 |
 | 4 | `tokio` | 1.53.3 | 141,805 | 4 / 0 | 无 | **Stage 2 (`S2.5`)** | crates.io `tokio 1.55.1`（精确最小子特性，禁 `full`/`tracing`） | 替换全部 9 处 `PreparedBlockingTask`（`runtime` 2、`native` 2、`southward-transport` 1、`core` 3、`web` 1）为标准 `tokio::task::spawn_blocking` + `Semaphore`；删 `[patch.crates-io] tokio` |
 | 5 | `triomphe` | 0.1.17 | 4,233 | 1 / 0 | 无 | **Stage 4 (`S4.7`)** | 删除依赖（回归 `std::sync::Arc`） | 清理全部 **3 处** `Arc::into_unique` + `Finalizer`：[ng-gateway-runtime/src/allocation/mod.rs](../../../ng-gateway-runtime/src/allocation/mod.rs#L121-L178)、**[ng-gateway-sdk/src/allocation/mod.rs#L194-L296](../../../ng-gateway-sdk/src/allocation/mod.rs#L194-L296)** 与 **[ng-gateway-runtime/src/admission/delegate.rs#L142](../../../ng-gateway-runtime/src/admission/delegate.rs#L142)**；最后在 `S4.7` 解散 `ng-gateway-runtime` 后删 `[patch.crates-io] triomphe` |
@@ -105,7 +105,7 @@ flowchart TD
 | 11 | `sea-orm` | 2.0.4 | 70,943 | 46 / 0 | 无 | **Stage 3 (`S3.1`)** | crates.io `sea-orm 2.0.4` + `sea-orm-migration 2.0.4` | 将 `ng-gateway-repository` 4 个文件的 `with_sqlite_connection`（[fingerprint.rs](../../../ng-gateway-repository/src/control_authority/fingerprint.rs#L299)、[branding/mod.rs](../../../ng-gateway-repository/src/branding/mod.rs#L310)、[history/mod.rs](../../../ng-gateway-repository/src/control_operation/history/mod.rs#L99)、[native/mod.rs](../../../ng-gateway-repository/src/control_operation/native/mod.rs#L232)）改回标准 SeaORM Entity/Statement API；删 `[patch.crates-io] sea-orm` |
 | 12 | `sqlx-sqlite` | 0.9.0 | 11,810 | 15 / 3 | **`ng-gateway-runtime`** | **Stage 3 (`S3.1`)** | crates.io `sqlx-sqlite >= 0.9.1` | 清理 `ng-gateway-storage/src/sql/sqlite.rs` 中的 `DataLease` / `AdmittedChannel` 与 `NativeJoinScope` 绑定，切标准 WAL 连接池；删 `[patch.crates-io] sqlx-sqlite` |
 | 13 | `futures-intrusive` | 0.5.0 | 13,004 | 20 / 0 | 无 | **Stage 3 (`S3.1`)** *(完全移除至 `S4.7`)* | 移除本地 Fork（`S3.1` 删 Fork，待 `S4.7` 解散 `ng-gateway-utils` 后彻底移除依赖） | 仅被魔改 `sqlx-sqlite` 的 `AdmittedChannel` 与 `ng-gateway-utils/src/zip_stream` 使用；`S3.1` 删 `[patch.crates-io] futures-intrusive` 并删除目录，`S4.7` 随 `ng-gateway-utils` 解散彻底清出 `Cargo.lock` |
-| 14 | `sfio-rustls-config` | 0.4.0 | 1,442 | 5 / 2 | **`ng-gateway-pki`** | **Stage 2 (`S2.2`)** | **方案 B：切回 crates.io 官方上游 `sfio-rustls-config = "0.4.0"`**（`MIT OR Apache-2.0`，零首方依赖） | 在 [third-party/dnp3/Cargo.toml#L75-L78](../../../third-party/dnp3/Cargo.toml#L75-L78) 删除 `path = "../sfio-rustls-config"` 切回官方 `0.4.0`；仅在 [master.rs](../../../third-party/dnp3/src/tcp/tls/master.rs#L144-L175) 删私有 `authority_pem()` & `retain_material()` 并新增 `from_rustls_config(...)` 供 `ng-driver-dnp3` 调用，**零破坏保留 `outstation.rs`/`tls/mod.rs` 及全部现有 TLS 测试**；删 `third-party/sfio-rustls-config` |
+| 14 | `sfio-rustls-config` | 0.4.0 | 1,442 | 5 / 2 | 原依赖 `ng-gateway-pki`，已解除 | **Stage 2 (`S2.2`) 已删除** | crates.io `sfio-rustls-config 0.4.3` (`MIT OR Apache-2.0`) | [DNP3 清单](../../../third-party/dnp3/Cargo.toml) 仅保留可选依赖和 SemVer 声明 `version = "0.4.0"`。根锁与独立锁均使用上游包。 |
 | 15 | `jmespath` | 0.5.0 | 6,525 | 8 / 2 | 无 | **S2.1 已清退** | `jaq-core 3.2.0` + `jaq-std 3.0.5` + `jaq-json 2.0.4` | [北向 codec](../../../ng-gateway-northward-codec/src/mapping/mod.rs) 原位切换至 `jq_v1`，删除根补丁并启用禁令。 |
 | 16 | `async-opcua-codegen` | 0.19.0 | 10,282 | 27 / 12 | **`ng-gateway-runtime`** | **Stage 2 (`S2.4`)** | crates.io `async-opcua-codegen 0.20.1`（或移除离线生成工具依赖） | 清理 `ng-gateway-engineering/opcua-codegen` 中的 `ByteBudget` 传参；从根 `workspace.members` 删除 `third-party/async-opcua-codegen` |
 | 17 | `async-opcua-xml` | 0.19.0 | 4,417 | 8 / 6 | 无 | **Stage 2 (`S2.4`)** | crates.io `async-opcua-xml 0.20.1` | 清理 `ng-gateway-engineering/opcua-codegen` 自定义 DOM 调用；从 `workspace.members` 与 `[patch.crates-io]` 删除 |
@@ -120,7 +120,7 @@ flowchart TD
 | 26 | `pulsar` | 6.9.1 | 20,815 | 25 / 10 | 无 *(通过回调渗透)* | **Stage 6 (`S6.1`)** *(Stage 2 `S2.3` 剥离计费)* | crates.io `pulsar >= 6.9.x` | Stage 2 (`S2.3`) 剥离 `data_owner`、`command_capacity.rs`、`metadata_backing.rs`、`compress/workspace.rs`、`JoinHandle::External`（删 ~80% 补丁），仅留 Exact-topic / Raw Snappy / EOF drain 提 PR 并登记 `third-party/PATCH_MANIFEST.toml`；合入后删除 |
 | 27 | `rust-ethernet-ip` | 1.2.1 | 22,049 | 10 / 6 | 无 | **Stage 6 (`S6.1`)** *(Stage 2 `S2.3` 剥离估算)* | crates.io `rust-ethernet-ip >= 1.2.x` 或自研 `ng-gateway-protocols/cip` | Stage 2 (`S2.3`) 剥离 `WriteLimits::required_working_bytes` 与 `Operation::storage_bytes()`，将 `WritePlan` 单次写提 PR 并登记 `third-party/PATCH_MANIFEST.toml`；6 个月未合入则收编为 `ng-gateway-protocols/cip` 并删除 Fork |
 | 28 | `rust-ethernet-ip-protocol` | 1.2.1 | 1,986 | 2 / 1 | 无 | **Stage 6 (`S6.1`)** *(Stage 2 `S2.3` 提 PR)* | crates.io `rust-ethernet-ip-protocol >= 1.2.x` 或自研 `ng-gateway-protocols/cip` | Stage 2 (`S2.3`) 整理 `SymbolPage` 与 `TextEncoding`/`ValueCodec` 提上游 PR 并登记 `third-party/PATCH_MANIFEST.toml`；6 个月未合入则随 #27 收编为 `ng-gateway-protocols/cip` 并删除 Fork |
-| 29 | `dnp3` | 1.7.0 | 51,817 | 44 / 5 | 间接（经本地 `sfio-rustls-config` 依赖 `ng-gateway-pki`） | **豁免** *(Stage 2 `S2.2` 方案 B 去耦)* | **暂维持现状**（`Stage 0 S0.1` 起 `deny.toml` 显式白名单豁免；商业授权由用户单独与作者沟通） | Stage 2 **`S2.2` 采用方案 B**：将 [third-party/dnp3/Cargo.toml#L75-L78](../../../third-party/dnp3/Cargo.toml#L75-L78) 指向 **crates.io 官方 `sfio-rustls-config = "0.4.0"`**（去掉 `path = "../sfio-rustls-config"`，零首方反向依赖且零破坏 `outstation.rs`/`tls/mod.rs` 及测试）；仅在 [master.rs](../../../third-party/dnp3/src/tcp/tls/master.rs#L28-L175) 删私有 `authority_pem()` / `_material_owner` / `retain_material()` 并提供 `from_rustls_config(...)` 供 `ng-gateway-southward/dnp3` 调用；同步清理驱动侧 `ByteBudget`/`ByteLease`/`DataLease` |
+| 29 | `dnp3` | 1.7.0 | 51,817 | 44 / 5 | 已解除经本地 sfio 的间接依赖 | **豁免**，`S2.2` 已去耦 | 保留原生协议补丁和 `deny.toml` 的许可豁免 | [主站](../../../third-party/dnp3/src/tcp/tls/master.rs) 通过 `TlsClientConfig::from_rustls_config` 接收驱动配置。原生文件接口遵循上游 sfio 语义，保留现有所有权测试。 |
 | **合计** | **29 个目录** | — | **1,428,961** | **833 / 247** | **11 直接 + 1 间接** | **S1:3 / S2:10 / S3:3 / S4:6 / S6:6 / 豁免:1** | **Stage 4 末清零 22 个（剩 7）；Stage 6 清零 28 个（仅留 `dnp3`）** | **全仓反向依赖归零（0 个）** |
 
 ---
@@ -140,11 +140,11 @@ flowchart TD
    - `Pkcs1Sha1` 签名返回 `BadSecurityPolicyRejected`，验签返回 `false`。`Basic128Rsa15` 和 `Basic256` 仍可解析，通道、证书、端点和身份令牌在使用前拒绝它们。既有现代策略使用的 RSA-OAEP 加密保持可用。验证 `Basic256Sha256`、`Aes128Sha256RsaOaep`、`Aes256Sha256RsaPss` 和显式启用的 `None` 端点，保留既有写入授权。
    - [服务端配置](../../../third-party/async-opcua-server/src/config/endpoint.rs)移除两种旧策略的四个专用构造函数。原调用方按所需签名、加密模式使用现代策略构造函数。`user_pass_security_policy_id` 与 `issued_token_security_policy` 的调用方须处理 `Result`。客户端要求安全连接时，若只有旧策略和 `None`，应返回错误。只有显式选择无安全端点时才使用 `None`。
    - 客户端选择会话端点时核对其宣告的令牌类型。签名算法 URI 必须匹配实际签名策略。根据 [OPC UA Part 4 §7.40](https://reference.opcfoundation.org/specs/OPC-10000-4/7) 解析令牌策略，空 URI 继承通道策略。仅签名的通道禁止显式使用 `None` 发送密码或签发令牌。证书令牌需要有效签名策略。无安全端点宣告受保护的令牌时，服务端也需要匹配的应用证书与私钥。匿名 `None` 仍可单独启用。自动注册发现服务时仅选择安全通道。
-2. **清单和锁文件**。删除表中前三个目录和根 `exclude` 条目。清除 `aws-lc-rs` 和 `pkcs5` 补丁及 sfio 的本地 `pkcs5` 路径。保留 `dnp3 = "=1.7.0"` 和 sfio 对 `ng-gateway-pki` 的依赖。根、DNP3、sfio 三份锁均须包含官方源与校验和。独立构建 Actix HTTP 时还会读取 [子目录配置](../../../third-party/actix-http/.cargo/config.toml)，删除其中的 AWS-LC 补丁并同步 [独立锁](../../../third-party/actix-http/Cargo.lock)。S1.3 时该独立锁按当时的工作区版本解析 `serde_json`。S2.1 的版本以根锁文件为准。
-   - **内存清零边界**。OPC UA 与 sfio 独立启用 `aes` 和 `cbc` 的 `zeroize` 特性，编译时检查具体加解密类型实现 `ZeroizeOnDrop`。上游 `pkcs5 0.7.1` 和 `scrypt 0.11.0` 未保留原 Fork 对派生密钥及 scrypt 内部工作区的 `Zeroizing` 包装。[sfio 的 PEM 导入](../../../third-party/sfio-rustls-config/src/pem.rs)仍对自有临时缓冲区清零，并在执行 KDF 前检查资源上限。导入互操作测试只验证功能。
+2. **清单和锁文件**。删除表中前三个目录和根 `exclude` 条目。清除 `aws-lc-rs` 和 `pkcs5` 补丁及 sfio 的本地 `pkcs5` 路径。S1.3 当时保留了 `dnp3 = "=1.7.0"` 和 sfio 对 `ng-gateway-pki` 的依赖，核对了根、DNP3 和 sfio 三份锁的官方源与校验和。S2.2 已删除本地 sfio 及其独立锁。独立构建 Actix HTTP 时还会读取 [子目录配置](../../../third-party/actix-http/.cargo/config.toml)，删除其中的 AWS-LC 补丁并同步 [独立锁](../../../third-party/actix-http/Cargo.lock)。S1.3 时该独立锁按当时的工作区版本解析 `serde_json`。S2.1 的版本以根锁文件为准。
+   - **内存清零边界**。S1.3 时 OPC UA 与本地 sfio 分别启用了 `aes` 和 `cbc` 的 `zeroize` 特性，编译时检查具体加解密类型实现 `ZeroizeOnDrop`。上游 `pkcs5 0.7.1` 和 `scrypt 0.11.0` 未保留原 Fork 对派生密钥及 scrypt 内部工作区的 `Zeroizing` 包装。当时的 sfio Fork 会在导入 PEM 时清零自有临时缓冲区，并在执行 KDF 前检查资源上限。导入互操作测试只验证功能。
 3. **依赖和导入导出**。按 [rand 公告](https://rustsec.org/advisories/RUSTSEC-2026-0097.html) 同步修复 0.8 和 0.9 线，检查包括 `quinn-proto` 和 `tungstenite` 在内的锁文件依赖。SDK 生产和 Web 开发依赖均从工作区继承 `calamine 0.41.0`，修复 [calamine 公告](https://rustsec.org/advisories/RUSTSEC-2026-0628.html)。`Range::from_sparse` 的 `CellLimitExceeded` 归入原有 `workbook dense cells` 资源错误。仅删除这两条豁免，保留其余十条。
 
-**S1.3 本地验收**。从仓库根目录执行。分别进入各目录检查依赖来源，确保 Cargo 读取子目录的配置。
+**S1.3 本地验收（历史命令）**。仅在 S1.3 快照的仓库根目录执行。分别进入各目录检查依赖来源，确保 Cargo 读取子目录的配置。S2.2 的双锁检查见 §1.4。
 
 ```bash
 set -eo pipefail
@@ -173,7 +173,7 @@ cargo nextest run --locked --profile ci-pr --build-jobs 2 -j 2 \
 | 顺序 | 所属阶段 / 会话 | 精准改动范围与调用方清理 | 本会话物理退场的 Fork / Crate | 独立可编译保证 |
 |---:|---|---|---|---|
 | **1** | **Stage 2 Track A · `S2.1`** | 已原位迁移 `ng-gateway-northward-codec`，同步 Kafka、Pulsar、基准与测试配置，详见 §3.2.7。 | 已删 `third-party/jmespath` | 保留现有编译入口，S2.7 再建 SPI。 |
-| **2** | **Stage 2 Track A · `S2.2`** | `third-party/dnp3` + `ng-driver-dnp3` 按 **§1.4 方案 B**：删私有 `authority_pem()` / `retain_material()`，新增 `from_rustls_config(...)`，`dnp3/Cargo.toml` 切回 crates.io 官方 `sfio-rustls-config = "0.4.0"` | 删 **`third-party/sfio-rustls-config`** | 零反向依赖且零破坏 `outstation.rs`/`tls/mod.rs` 及测试 |
+| **2** | **Stage 2 Track A · `S2.2`** | 已按 §1.4 方案 B 锁定 crates.io `sfio-rustls-config 0.4.3`。`ng-driver-dnp3` 用 `ng-gateway-pki` 和 `rustls` 构造配置，保留 SDK 0.7.0 契约至 S3.3。 | 已删 `third-party/sfio-rustls-config` | DNP3 无首方依赖。默认特征与 `unstable,serial,tls-aws-lc` 分别编译。 |
 | **3** | **Stage 2 Track A · `S2.3`** | `third-party/{pulsar,rust-ethernet-ip,rust-ethernet-ip-protocol}` 剥离 `ByteBudget` 与内存估算字段瘦身，落盘 **`third-party/PATCH_MANIFEST.toml`** 并同步适配南北向驱动调用方 | 0 删（3 个协议薄 Fork 瘦身） | 独立连接器，零反向依赖 |
 | **4** | **Stage 2 Track A · `S2.4`** | OPC UA 全族升 `async-opcua 0.20.1`：清 `opcua`/`opcua-server`/`opcua-codegen` 的 `DecodeScope`/`ByteBudget`/`AdmittedClone`，3 核心薄 Fork（`core`/`client`/`server`）剥离 `ByteBudget` | **删 7 个外围 `async-opcua-*`**（`codegen/xml/types/macros/core-namespace/nodes/crypto`） | 一次消除 7/10 `runtime` 反向依赖，自成闭合子图 |
 | **5** | **Stage 2 Track A · `S2.5`** | 替换全仓 9 处 `PreparedBlockingTask`（`runtime` 2、`native` 2、`southward-transport` 1、`core` 3、`web` 1）为标准 `tokio::task::spawn_blocking` + `Semaphore`，切 crates.io `tokio 1.55.1`（精确最小子特性，禁 `full`/`tracing`） | **删 `third-party/tokio`** | `tokio` Fork 仅此 1 个私有公开符号；Stage 2 Track A 累计删 10 Fork（与 Track B `S2.6`–`S2.9` 并行汇合） |
@@ -219,37 +219,37 @@ cargo nextest run --workspace -j 2
 
 ---
 
-### 1.4 `third-party/dnp3` 暂维持现状与 `deny.toml` 显式白名单豁免方案
+### 1.4 DNP3 方案 B 与许可豁免
 
-#### Stage 2（`S2.2`）采用方案 B 对 `third-party/dnp3` 与 `sfio-rustls-config` 的零破坏退场改造
+#### S2.2 已切断 DNP3 对首方 PKI 的反向依赖
 
-DNP3 的主站、从站、TLS 模块及相关测试共六处使用 `sfio-rustls-config`。方案 B 保留上游依赖，在驱动侧准备 TLS 配置，解除 DNP3 对首方 PKI 的间接依赖。
+S2.2 已删除本地 `third-party/sfio-rustls-config`、根清单的排除项和独立锁跟踪例外。[DNP3 清单](../../../third-party/dnp3/Cargo.toml) 和 [原始清单](../../../third-party/dnp3/Cargo.toml.orig) 使用标准 SemVer 声明 `sfio-rustls-config = { version = "0.4.0", optional = true }`。[根锁](../../../Cargo.lock) 和 [DNP3 独立锁](../../../third-party/dnp3/Cargo.lock) 均锁定 crates.io `sfio-rustls-config 0.4.3`，版本、来源和校验和一致。分别在根目录和 `third-party/dnp3` 下执行 `cargo metadata --locked --format-version 1`，两棵依赖树各自只有一个 `rustls` 和一个 `rustls-pki-types`，DNP3 独立树不含首方包。
 
-> **`S2.2` 必须整删 `third-party/sfio-rustls-config`，切回 crates.io 官方 `sfio-rustls-config 0.4.0`，不得因 `S1.3` 的 `aes` / `cbc` 清零断言保留 Fork。**
+[主站 TLS 配置](../../../third-party/dnp3/src/tcp/tls/master.rs) 已删除私有 PEM 构造器和材料所有权字段。宿主注入接口仅在启用 `unstable` 时可用。
 
-1. **物理删除本地 Fork 并切回 crates.io 官方 `sfio-rustls-config = "0.4.0"`**：删除 `third-party/sfio-rustls-config/` 目录与根 `Cargo.toml` `exclude` 条目；将 [third-party/dnp3/Cargo.toml#L75-L78](../../../third-party/dnp3/Cargo.toml#L75-L78) 中的 `sfio-rustls-config = { version = "0.4.0", path = "../sfio-rustls-config", optional = true }` 去掉 `path` 改为指向 crates.io 官方 **`sfio-rustls-config = { version = "0.4.0", optional = true }`**（`outstation.rs`、`tls/mod.rs`、`owner_tests.rs` 与 `native_tls_*` 测试 100% 零改动直接编过！）；
-2. **仅清理 `master.rs` 私有补丁并新增 `from_rustls_config` 注入入口**：修改 [third-party/dnp3/src/tcp/tls/master.rs](../../../third-party/dnp3/src/tcp/tls/master.rs#L22-L175)，仅删除依赖本地 Fork 私有函数的 `authority_pem()` 以及 `_material_owner` / `retain_material()`，新增极简无首方依赖构造器供 `ng-driver-dnp3` 注入 `ng-gateway-pki` 构造的配置：
-   ```rust
-   /// Constructs a DNP3 TLS client configuration from a pre-built rustls client config.
-   ///
-   /// The caller (`ng-gateway-spi/pki`) owns PEM parsing, certificate chain validation,
-   /// and explicit `aws_lc_rs` CryptoProvider selection, keeping `dnp3` decoupled
-   /// from any first-party crate while retaining upstream `sfio-rustls-config = "0.4.0"`
-   /// for `outstation.rs` and existing TLS test suites.
-   pub fn from_rustls_config(
-       server_name: ServerName<'static>,
-       config: Arc<rustls::ClientConfig>,
-       mutual_authentication: bool,
-   ) -> Self {
-       Self {
-           server_name,
-           config,
-           #[cfg(feature = "unstable")]
-           mutual_authentication,
-       }
-   }
-   ```
-3. **清理 `ng-gateway-southward/dnp3` 驱动侧 `ByteBudget` 耦合**：删除 [connector.rs](../../../ng-gateway-southward/dnp3/src/connector.rs#L27-L83)、[handler.rs](../../../ng-gateway-southward/dnp3/src/handler.rs#L17-L262)、[control.rs](../../../ng-gateway-southward/dnp3/src/control.rs#L386) 中的 `ByteBudget`/`ByteLease`/`DataLease` 参数，改以固定消息/分片上限常数约束，并在 [ng-gateway-southward/dnp3/src/tls.rs](../../../ng-gateway-southward/dnp3/src/tls.rs#L205-L235) 调用 `ng_gateway_spi::pki::build_mtls_client_config(...)` 后传入 `TlsClientConfig::from_rustls_config`。
+```rust
+/// Construct a TLS client configuration from a caller-provided `rustls::ClientConfig`.
+#[cfg(feature = "unstable")]
+pub fn from_rustls_config(
+    server_name: ServerName<'static>,
+    config: Arc<rustls::ClientConfig>,
+    mutual_authentication: bool,
+) -> Self {
+    Self {
+        server_name,
+        config,
+        mutual_authentication,
+    }
+}
+```
+
+**生产驱动**。[驱动 TLS 模块](../../../ng-gateway-southward/dnp3/src/tls.rs) 用工作区 `ng-gateway-pki` 校验 PEM 角色、块数和大小。CA 包和客户端证书链各限 256 KiB、64 张证书，私钥文件限 128 KiB。每块 DER 上限为 64 KiB。只接受一把未加密的 PKCS#8、PKCS#1 或 SEC1 私钥。准备阶段显式选择 `aws_lc_rs` 并用 `CertifiedKey::keys_match()` 校验叶证书与私钥。客户端只信任配置的 CA，仅按 SAN 校验 DNS 名或 IP 地址，禁用会话恢复和证书压缩。TLS 1.2 下限允许 1.2 和 1.3，TLS 1.3 下限只允许 1.3。
+
+`PreparedTls::for_attempt` 为每次连接创建持有 `Prepared` 的证书解析器，调用 `TlsClientConfig::from_rustls_config` 时传入 `true`。若对端未请求客户端证书，主站拒绝建立 DNP3 会话。驱动仍使用 `ng-gateway-sdk 0.7.0`，`ByteBudget` 和 `Prepared` 契约到 S3.3 再随 `ng-gateway-spi` 迁移。
+
+**原生文件接口**。生产驱动不调用 `TlsClientConfig` 和 [`TlsServerConfig`](../../../third-party/dnp3/src/tcp/tls/outstation.rs) 的 `full_pki` 或 `self_signed`。这些接口保留原签名和所有权测试，按上游 0.4.3 的规则读取完整文件。上游只识别 PKCS#8 和 PKCS#1 明文私钥，允许私钥文件混入证书，且 `full_pki` 的 CA 包不受驱动的 64 张上限约束。
+
+S2.2 已移除 sfio 的 `skip`，启用 `wrappers = ["dnp3"]`，仅允许 DNP3 直接依赖 sfio。`dnp3 = "=1.7.0"` 的许可豁免保持不变，实际标识符与文件哈希以[根配置](../../../deny.toml#L58-L67)为准。
 
 #### `deny.toml` 显式带注释白名单豁免配置
 
@@ -276,16 +276,15 @@ confidence-threshold = 0.8
 # Guard:  Must NOT transitively pull any first-party crate or additional non-OSS crates.
 # Review: Re-evaluate upon commercial agreement completion or clean-room replacement.
 [[licenses.clarify]]
-crate = "dnp3"
+name = "dnp3"
 version = "=1.7.0"
-expression = "LicenseRef-StepFunctionIO-Commercial-Exempt"
-license-files = [
-    { path = "LICENSE.txt", hash = 0xe30022e9 },
-]
+expression = "LicenseRef-StepFunc-NonCommercial"
+license-files = [{ path = "LICENSE.txt", hash = 0x61b99a4d }]
 
 [[licenses.exceptions]]
-crate = "dnp3"
-allow = ["LicenseRef-StepFunctionIO-Commercial-Exempt"]
+name = "dnp3"
+version = "=1.7.0"
+allow = ["LicenseRef-StepFunc-NonCommercial"]
 ```
 
 ---
@@ -1506,7 +1505,7 @@ dbg_macro = "deny"
 
 [patch.crates-io]
 # EXEMPTION [EX-DNP3-001]: Commercial license handled separately with Step Function I/O.
-# Plan B (Stage 2 S2.2): switched to official crates.io `sfio-rustls-config = "0.4.0"`; zero first-party deps.
+# S2.2 locked sfio-rustls-config 0.4.3 from crates.io and removed the last first-party dependency from dnp3.
 dnp3 = { path = "./third-party/dnp3" }
 
 [workspace.dependencies]
@@ -1658,16 +1657,15 @@ allow = [
 # EXEMPTION [EX-DNP3-001]: Active customer field dependency; commercial licensing
 # handled directly with Step Function I/O outside automated open-source CI.
 [[licenses.clarify]]
-crate = "dnp3"
+name = "dnp3"
 version = "=1.7.0"
-expression = "LicenseRef-StepFunctionIO-Commercial-Exempt"
-license-files = [
-    { path = "LICENSE.txt", hash = 0xe30022e9 },
-]
+expression = "LicenseRef-StepFunc-NonCommercial"
+license-files = [{ path = "LICENSE.txt", hash = 0x61b99a4d }]
 
 [[licenses.exceptions]]
-crate = "dnp3"
-allow = ["LicenseRef-StepFunctionIO-Commercial-Exempt"]
+name = "dnp3"
+version = "=1.7.0"
+allow = ["LicenseRef-StepFunc-NonCommercial"]
 
 [bans]
 multiple-versions = "warn"
@@ -1690,7 +1688,7 @@ deny = [
     { name = "maitake-sync", reason = "Replaced by tokio-util CancellationToken" },
     { name = "triomphe", reason = "Replaced by std::sync::Arc" },
     { name = "futures-intrusive", reason = "Retired with sqlx-sqlite/zip_stream forks" },
-    { name = "sfio-rustls-config", wrappers = ["dnp3"], reason = "Plan B: only exempted `dnp3` may pull official crates.io `sfio-rustls-config 0.4.0`; first-party code uses `ng-gateway-spi/pki`" },
+    { name = "sfio-rustls-config", wrappers = ["dnp3"], reason = "Keep sfio-rustls-config confined inside dnp3" },
     { name = "sled", reason = "Unmaintained embedded DB with known corruption bugs" },
     { name = "redb", reason = "Architecture decision: use atomic binary snapshot / SQLite WAL instead" },
     { name = "fjall", reason = "Architecture decision: use segmented WAL / SQLite WAL instead" },
@@ -1758,7 +1756,7 @@ fi
 | **基线现状 (`main`)** | **29** | **1,428,961** | **11 (+1 间接)** | `http 0.2+1.4`、`h2 0.3+0.4` | 冻结密码库、148k 冗余 xtask、高维护税 |
 | **Stage 0 (`S0.1`) 结束** | **29** (0) | **1,428,961** | 11 (+1 间接) | `http 0.2+1.4`、`h2 0.3+0.4` | 双仓 `refactor/v1`、过渡 `ci-pr.yml` + Stage 0 `deny.toml`（显式白名单豁免 `dnp3`）、`resolver = "3"` + `panic = "unwind"` |
 | **Stage 1 (`S1.1`–`S1.3` · M1 Gate)** | **26** (-3) | **1,393,694** | 11 (+1 间接) | `http 0.2+1.4`、`h2 0.3+0.4` | 删 97% `xtask` + 清 `ng_measurement` + 解 `=` 锁死；`S1.3` 删 `aws-lc-rs`/`pkcs5`/`scrypt` 回归 `aws-lc-rs >= 1.20.0`、运行期拒用 `Basic128Rsa15` 和 `Basic256` |
-| **Stage 2 (`S2.1`–`S2.5` + Track B `S2.6`–`S2.9`)** | **16** (-10) | **~352,600** *(删 1,022,233 行 + 6 协议薄 Fork 剥 `ByteBudget`)* | **3** *(仅剩 `sqlx-sqlite`、`actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | Track A：`jaq-core 3.2.0`、方案 B 切 crates.io `sfio-rustls-config 0.4.0`、`PATCH_MANIFEST.toml`、`async-opcua 0.20.1`（删 7 外围 Fork）、`tokio 1.55.1`（最小特性）；Track B 并行建成 `types`/`macros`/`spi`/`ng-netd`（`zbus 6.0`）/`ng-iec61850-lint` |
+| **Stage 2 (`S2.1`–`S2.5` + Track B `S2.6`–`S2.9`)** | **16** (-10) | **~352,600** *(删 1,022,233 行 + 6 协议薄 Fork 剥 `ByteBudget`)* | **3** *(仅剩 `sqlx-sqlite`、`actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | Track A：`jaq-core 3.2.0`、方案 B 已切回 crates.io `sfio-rustls-config 0.4.3`、`PATCH_MANIFEST.toml`、`async-opcua 0.20.1`（删 7 外围 Fork）、`tokio 1.55.1`（最小特性）；Track B 并行建成 `types`/`macros`/`spi`/`ng-netd`（`zbus 6.0`）/`ng-iec61850-lint` |
 | **Stage 3 (`S3.1`–`S3.5` · M2 Gate)** | **13** (-3) | **~256,800** | **2** *(仅剩 `actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | `S3.1` 一次性写对 `sea-orm 2.0.4` + `sea-orm-migration 2.0.4` + `argon2 0.6.0`（删 3 DB Fork）；`S3.2` `prometheus-client 0.26.0` + `mqtt_checkpoint.bin` 原子快照 |
 | **Stage 4 (`S4.5` + `S4.7` · M3 Gate)** | **7** (-6) | **~156,000** *(6 薄协议 Fork 基线 + <750 行 diff + 豁免 `dnp3`)* | **0** | **彻底清零（单一 `http 1.x` + `h2 0.4`）** | `S4.5` 一次性写对 `axum 0.8.9`/`hyper 1.13`/`garde 0.23.0`/`tower_governor 0.8.0`/`governor 0.10.4`/`utoipa 6.0.0`/`rust-embed 8.13.0`（删 5 Web 栈 Fork）；`S4.7` 解散 `ng-gateway-runtime`/`plugin-runtime`/`utils` + `triomphe` + `maitake_sync::Spinlock` + `ByteBudget`，全仓翻转 `edition = "2024"` + 全量 `deny.toml` |
 | **Stage 5 (`S5.1`–`S5.5`)** | **7** (0) | **~156,000** | **0** | **彻底清零** | `S5.1`–`S5.2` `tonic 0.14.11` + `tonic-prost 0.14`；`S5.3` `async_zip 0.0.19` + `pcap-file 3.0.0`；`S5.5` `gungraun 0.20.2` / `criterion 0.8.2` / `dhat 0.3.3` + `renovate.json5` |

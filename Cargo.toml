@@ -68,7 +68,6 @@ exclude = [
   "third-party/rust-ethernet-ip",
   "third-party/rust-ethernet-ip-protocol",
   "third-party/h2",
-  "third-party/sfio-rustls-config",
   "third-party/actix-http",
   "third-party/flate2",
   "third-party/tokio",

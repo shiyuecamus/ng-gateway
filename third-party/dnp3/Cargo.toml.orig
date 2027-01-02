@@ -29,7 +29,7 @@ scursor = "0.2.0"
 tokio-util = { version = "0.7", features = ["rt"] }
 
 # TLS dependencies
-sfio-rustls-config = { version = "0.4.0", path = "../sfio-rustls-config", optional = true }
+sfio-rustls-config = { version = "0.4.0", optional = true }
 tokio-rustls = { version = "0.26.0", features = ["tls12"], default-features = false, optional = true }
 
 # serial dependencies

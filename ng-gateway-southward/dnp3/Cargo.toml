@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ng-gateway-models.workspace = true
+ng-gateway-pki.workspace = true
 ng-gateway-sdk = "0.7.0"
 anyhow = { version = "1.0.104" }
 arc-swap = { version = "1.9.2" }
@@ -27,6 +28,7 @@ chrono = { version = "0.4.45" }
 tokio-serial = { version = "5.5.0" }
 # PIN-REASON: deny.toml limits the license exception to dnp3 1.7.0. Review it before changing versions.
 dnp3 = { version = "=1.7.0", default-features = false, features = ["unstable", "serial", "tls-aws-lc"] }
+rustls.workspace = true
 rustls-pki-types.workspace = true
 sha2.workspace = true
 hex.workspace = true
@@ -39,7 +41,12 @@ nix = { version = "0.31.3", default-features = false, features = ["fs", "user"] 
 exacl = { version = "0.13.0", default-features = false }
 
 [dev-dependencies]
+pem-rfc7468 = { workspace = true, features = ["alloc"] }
+rcgen.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
 uuid = { workspace = true }
+x509-parser.workspace = true
 
 [dev-dependencies.ng-gateway-test-support]
 path = "../../tests/support"

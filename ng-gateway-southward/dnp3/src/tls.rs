@@ -1,7 +1,8 @@
 //! Admitted DNP3 client identity and trust material for the native master task.
 
 use crate::types::{Dnp3Channel, Dnp3Connection, Dnp3TlsFile, Dnp3TlsMinimum, Dnp3TlsSecurity};
-use dnp3::tcp::tls::{MinTlsVersion, TlsClientConfig};
+use dnp3::tcp::tls::TlsClientConfig;
+use ng_gateway_pki::pem::{Document, Kind, Limits, Role};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -9,10 +10,17 @@ use ng_gateway_sdk::{
         RuntimeChannel,
     },
 };
-use rustls_pki_types::ServerName;
+use rustls::{
+    client::{ResolvesClientCert, Resumption},
+    crypto::aws_lc_rs,
+    sign::{CertifiedKey, SingleCertAndKey},
+    version::{TLS12, TLS13},
+    ClientConfig, RootCertStore, SignatureScheme,
+};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::Metadata;
-use std::{path::Component, sync::Arc};
+use std::{fmt, mem, path::Component, sync::Arc};
 use tokio::task;
 use zeroize::Zeroizing;
 
@@ -29,10 +37,81 @@ use {
 
 const MAX_CERTIFICATE_FILE: usize = 256 * 1024;
 const MAX_KEY_FILE: usize = 128 * 1024;
+const MAX_DER_BLOCK: usize = 64 * 1024;
 const MAX_MATERIAL_BYTES: usize = MAX_CERTIFICATE_FILE * 2 + MAX_KEY_FILE;
 
-fn invalid(reason: &str) -> DriverError {
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "../tests/unit/tls.rs"]
+mod tests;
+
+fn invalid(reason: &'static str) -> DriverError {
     DriverError::ConfigurationError(format!("DNP3 TLS: {reason}"))
+}
+
+fn der_buffer(length: usize) -> DriverResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| invalid("DER allocation failed"))?;
+    bytes.resize(length, 0);
+    Ok(bytes)
+}
+
+fn certificates(input: &[u8]) -> DriverResult<Vec<CertificateDer<'static>>> {
+    let document = Document::parse(
+        input,
+        Role::Certificates,
+        Limits {
+            encoded_bytes: MAX_CERTIFICATE_FILE,
+            decoded_block_bytes: MAX_DER_BLOCK,
+            decoded_total_bytes: MAX_CERTIFICATE_FILE,
+            blocks: 64,
+        },
+    )
+    .map_err(|_| invalid("invalid certificate PEM bundle"))?;
+    let mut certificates = Vec::new();
+    certificates
+        .try_reserve_exact(document.block_count())
+        .map_err(|_| invalid("certificate allocation failed"))?;
+    for block in document.blocks() {
+        let block = block.map_err(|_| invalid("invalid certificate block"))?;
+        let mut bytes = der_buffer(block.decoded_len())?;
+        block
+            .decode_into(&mut bytes)
+            .map_err(|_| invalid("certificate decoding failed"))?;
+        certificates.push(CertificateDer::from(bytes));
+    }
+    Ok(certificates)
+}
+
+fn private_key(input: &[u8]) -> DriverResult<PrivateKeyDer<'static>> {
+    let document = Document::parse(
+        input,
+        Role::PrivateKey,
+        Limits {
+            encoded_bytes: MAX_KEY_FILE,
+            decoded_block_bytes: MAX_DER_BLOCK,
+            decoded_total_bytes: MAX_DER_BLOCK,
+            blocks: 1,
+        },
+    )
+    .map_err(|_| invalid("expected one unencrypted private key"))?;
+    let block = document
+        .blocks()
+        .next()
+        .ok_or_else(|| invalid("missing private key"))?
+        .map_err(|_| invalid("invalid private key block"))?;
+    let kind = block.kind();
+    let mut output = Zeroizing::new(der_buffer(block.decoded_len())?);
+    block
+        .decode_into(&mut output)
+        .map_err(|_| invalid("private key decoding failed"))?;
+    match kind {
+        Kind::Pkcs8PrivateKey => Ok(PrivateKeyDer::Pkcs8(mem::take(&mut *output).into())),
+        Kind::Pkcs1PrivateKey => Ok(PrivateKeyDer::Pkcs1(mem::take(&mut *output).into())),
+        Kind::Sec1PrivateKey => Ok(PrivateKeyDer::Sec1(mem::take(&mut *output).into())),
+        _ => Err(invalid("unsupported private key format")),
+    }
 }
 
 impl Dnp3TlsFile {
@@ -177,6 +256,39 @@ impl Dnp3TlsSecurity {
         Ok([ca, certificate, key])
     }
 
+    fn client_config(&self, ca: &[u8], client: &[u8], key: &[u8]) -> DriverResult<ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        for certificate in certificates(ca)? {
+            roots
+                .add(certificate)
+                .map_err(|_| invalid("invalid CA certificate"))?;
+        }
+        let chain = certificates(client)?;
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let signing_key = provider
+            .key_provider
+            .load_private_key(private_key(key)?)
+            .map_err(|_| invalid("private key import failed"))?;
+        let certified = CertifiedKey::new(chain, signing_key);
+        certified
+            .keys_match()
+            .map_err(|_| invalid("client certificate and private key do not match"))?;
+        let versions = match self.min_tls_version {
+            Dnp3TlsMinimum::Tls12 => &[&TLS12, &TLS13][..],
+            Dnp3TlsMinimum::Tls13 => &[&TLS13][..],
+        };
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .map_err(|_| invalid("unsupported TLS version policy"))?
+            .with_root_certificates(roots)
+            .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+        // Each physical attempt must witness its own client certificate request.
+        config.resumption = Resumption::disabled();
+        config.cert_compressors.clear();
+        config.cert_decompressors.clear();
+        Ok(config)
+    }
+
     fn envelope(encoded: usize) -> usize {
         // PEM, decoded input, verification state, key import staging and one
         // bounded file sweep share the host's original material reservation.
@@ -187,7 +299,8 @@ impl Dnp3TlsSecurity {
 /// Immutable connection policy and its already compiled native material.
 pub(super) struct PreparedTls {
     connection: Dnp3Connection,
-    configuration: TlsClientConfig,
+    server_name: ServerName<'static>,
+    client_config: Arc<ClientConfig>,
     retained_bytes: usize,
 }
 
@@ -210,20 +323,14 @@ impl PreparedTls {
             };
             security.validate()?;
             let [ca, client, key] = security.read(&context)?;
-            let name = ServerName::try_from(security.server_name.clone())
+            let server_name = ServerName::try_from(security.server_name.clone())
                 .map_err(|_| invalid("invalid server certificate name"))?;
-            let minimum = match security.min_tls_version {
-                Dnp3TlsMinimum::Tls12 => MinTlsVersion::V12,
-                Dnp3TlsMinimum::Tls13 => MinTlsVersion::V13,
-            };
-            let configuration = TlsClientConfig::authority_pem(name, &ca, &client, &key, minimum)
-                .map_err(|_| {
-                invalid("CA, client certificate or private key could not be compiled")
-            })?;
+            let client_config = Arc::new(security.client_config(&ca, &client, &key)?);
             context.check()?;
             Ok::<_, DriverError>(Self {
                 connection: connection.clone(),
-                configuration,
+                server_name,
+                client_config,
                 retained_bytes: Dnp3TlsSecurity::envelope(ca.len() + client.len() + key.len()),
             })
         })
@@ -234,7 +341,39 @@ impl PreparedTls {
 
     /// Native TLS owns the original receipt until its handshake and connection retire.
     pub(super) fn for_attempt(&self, owner: Arc<dyn Send + Sync>) -> TlsClientConfig {
-        self.configuration.retain_material(owner)
+        let mut attempt = (*self.client_config).clone();
+        // The owner includes this PreparedTls. Only the attempt may point back to it.
+        attempt.client_auth_cert_resolver = Arc::new(RetainedClientCertResolver {
+            delegate: attempt.client_auth_cert_resolver,
+            _owner: owner,
+        });
+        TlsClientConfig::from_rustls_config(self.server_name.clone(), Arc::new(attempt), true)
+    }
+}
+
+struct RetainedClientCertResolver {
+    delegate: Arc<dyn ResolvesClientCert>,
+    _owner: Arc<dyn Send + Sync>,
+}
+
+impl fmt::Debug for RetainedClientCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetainedClientCertResolver")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResolvesClientCert for RetainedClientCertResolver {
+    fn resolve(&self, roots: &[&[u8]], schemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        self.delegate.resolve(roots, schemes)
+    }
+
+    fn has_certs(&self) -> bool {
+        self.delegate.has_certs()
+    }
+
+    fn only_raw_public_keys(&self) -> bool {
+        self.delegate.only_raw_public_keys()
     }
 }
 

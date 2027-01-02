@@ -76,12 +76,11 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 # cargo-deny 0.22.3 treats these local forks as publishable. Its path
-# exception misses their five local edges. CI compares all manifests without
-# these four version-specific skips against the PR base.
+# exception misses their four local edges. CI compares all manifests without
+# these three version-specific skips against the PR base.
 skip = [
     { name = "actix-http", version = "=3.20.1", reason = "S4.5 remove the local runtime and compression edges" },
     { name = "h2", version = "=0.3.27", reason = "S4.5 remove the local runtime edge" },
-    { name = "sfio-rustls-config", version = "=0.4.0", reason = "S2.2 remove the local PKI edge" },
     { name = "sqlx-sqlite", version = "=0.9.0", reason = "S3.1 remove the local runtime edge" },
 ]
 deny = [
@@ -92,8 +91,7 @@ deny = [
     { name = "dnp3", wrappers = ["ng-driver-dnp3"], reason = "Keep the license exception inside the DNP3 driver" },
 
     "jmespath",
-    # S2.2 remove the local sfio-rustls-config patch and require crates.io.
-    # { name = "sfio-rustls-config", wrappers = ["dnp3"] },
+    { name = "sfio-rustls-config", wrappers = ["dnp3"], reason = "Keep sfio-rustls-config confined inside dnp3" },
     # S2.5 remove the tokio fork and reject local patches, not upstream tokio.
     # S3.1 retire the sea-orm, sqlx-sqlite and futures-intrusive forks.
     # Enforce the SeaORM boundary after moving repository and test users.

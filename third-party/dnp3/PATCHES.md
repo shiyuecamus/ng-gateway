@@ -1,7 +1,9 @@
 # DNP3 native ownership and control patch
 
-The `tls` and `tls-aws-lc` profiles use the repository's SFIO package and its
-shared `ng-gateway-pki` PEM input contract. Those profiles require Rust 1.99.1.
+The `tls` and `tls-aws-lc` profiles use `sfio-rustls-config` with the SemVer
+requirement `version = "0.4.0"`. Both the workspace and standalone lockfiles
+resolve to `sfio-rustls-config 0.4.3` from crates.io. This crate has no direct
+or transitive dependencies on gateway crates.
 
 This directory is based on the formal `dnp3 1.7.0` release package from Step Function I/O (release revision `d7ccb9f6c0a8dc2900e90ca8d0a9a9d5336bb8ca`). The original local ownership patch was imported from `1.7.0-RC1` revision `553bc17246c2b46d278e69ffc0950878ec964857` and its evidence remains historical. The upstream `LICENSE.txt` is unchanged (SHA-256 `e30022e9ddc5ecc565f793beb2477109aa51bacd8b049fe3b9cb59cfc45b2b43`). Use, modification, and distribution rely on the project's separately confirmed commercial authorization; the license file is not an open-source grant.
 
@@ -19,7 +21,11 @@ The independent peer also sets `PARAMETER_ERROR` alongside exact object status e
 
 The formal rebase carries the deferred poll/keepalive start and cancel-safe outstation event teardown fixes. Unconfirmed events are re-armed on connection retirement. The optional upstream event-discard API and global zero-length-octet setting are not silently enabled by the gateway. The native serial constraint and its original manifest both select tokio-serial 5.5.0.
 
-Product features explicitly select `unstable`, `serial`, and `tls-aws-lc` with default features disabled. The unstable flag selects the actual formal builder/task interface; it is not a claim of semver stability. The maintained `sfio-rustls-config 0.4.0` dependency selects its provider explicitly in client/server authority and pinned-certificate constructors and verifiers. Pinned verification retains the same provider rather than allocating another on each callback. Its opposite-global-provider regression uses both backends only in an isolated dev graph; production remains single AWS-LC. Native `MinTlsVersion::V12` allows 1.2/1.3 and V13 excludes 1.2.
+Product builds disable default features and select `unstable`, `serial`, and `tls-aws-lc`. The `unstable` feature exposes `TlsClientConfig::from_rustls_config`. The gateway driver passes a server name, an `Arc<rustls::ClientConfig>`, and `true` for mutual authentication. The master rejects the connection if the peer does not request a client certificate. The driver's certificate resolver keeps the prepared material alive for each connection attempt.
+
+The driver uses `ng-gateway-pki` to enforce PEM size, count, and role limits. It accepts one unencrypted PKCS#8, PKCS#1, or SEC1 key and checks that it matches the leaf certificate before connecting. The driver explicitly selects AWS-LC, trusts only the supplied CA bundle, verifies the server name against the SAN only, and disables session resumption and certificate compression.
+
+The native `full_pki` and `self_signed` file constructors on `TlsClientConfig` and `TlsServerConfig` follow the upstream 0.4.3 rules. The gateway driver never calls them. Upstream reads whole files, accepts certificates alongside a plaintext key, and recognizes PKCS#8 and PKCS#1 plaintext keys only. Its CA loader does not enforce the driver's 64-certificate limit. Native `MinTlsVersion::V12` allows TLS 1.2 and 1.3. `V13` allows only TLS 1.3.
 
 The license and native wire ownership remain unchanged. Historical A2 evidence remains in `roadmap/evidence/2026-10-15-a2-dnp3-adapter/checkpoint.json`. Current formal migration, source/lock identities, exact published inputs, real peer/host/SQLite/UI/TLS/PTY/resource/restart measurements, and restoration receipts are tracked in `roadmap/evidence/2026-10-20-unified-closure/uc08-formal-stage.json` and its source-bound evidence. Candidate checks do not certify actual shared R delivery, physical hardware or the entire production plan. Mac PTY tests use the serialport-documented baud-zero mode and do not change product hardware defaults.
 

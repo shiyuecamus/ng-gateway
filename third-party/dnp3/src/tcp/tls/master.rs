@@ -26,8 +26,6 @@ pub struct TlsClientConfig {
     config: Arc<rustls::ClientConfig>,
     #[cfg(feature = "unstable")]
     mutual_authentication: bool,
-    #[cfg(feature = "unstable")]
-    _material_owner: Option<Arc<dyn Send + Sync>>,
 }
 
 impl TlsClientConfig {
@@ -105,8 +103,6 @@ impl TlsClientConfig {
             config: Arc::new(config),
             #[cfg(feature = "unstable")]
             mutual_authentication: false,
-            #[cfg(feature = "unstable")]
-            _material_owner: None,
         })
     }
 
@@ -139,42 +135,24 @@ impl TlsClientConfig {
             config: Arc::new(config),
             #[cfg(feature = "unstable")]
             mutual_authentication: false,
-            #[cfg(feature = "unstable")]
-            _material_owner: None,
         })
     }
 
-    /// Compile pre-admitted PEM for an explicitly named, mutually authenticated peer.
+    /// Construct a TLS client configuration from a caller-provided `rustls::ClientConfig`.
+    ///
+    /// The caller owns PEM admission, certificate verification policy, and explicit
+    /// `rustls::crypto::CryptoProvider` selection. When `mutual_authentication` is `true`,
+    /// each handshake fails closed if the peer does not request a client certificate.
     #[cfg(feature = "unstable")]
-    pub fn authority_pem(
+    pub fn from_rustls_config(
         server_name: ServerName<'static>,
-        ca: &[u8],
-        client_chain: &[u8],
-        private_key: &[u8],
-        minimum: MinTlsVersion,
-    ) -> Result<Self, TlsError> {
-        let config = sfio_rustls_config::client::authority_pem(
-            minimum.into(),
-            ca,
-            client_chain,
-            private_key,
-        )?;
-        Ok(Self {
-            server_name,
-            config: Arc::new(config),
-            mutual_authentication: true,
-            _material_owner: None,
-        })
-    }
-
-    /// Share immutable crypto state and retain the host material receipt with the native attempt.
-    #[cfg(feature = "unstable")]
-    pub fn retain_material(&self, owner: Arc<dyn Send + Sync>) -> Self {
+        config: Arc<rustls::ClientConfig>,
+        mutual_authentication: bool,
+    ) -> Self {
         Self {
-            server_name: self.server_name.clone(),
-            config: Arc::clone(&self.config),
-            mutual_authentication: self.mutual_authentication,
-            _material_owner: Some(owner),
+            server_name,
+            config,
+            mutual_authentication,
         }
     }
 
