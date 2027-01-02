@@ -90,7 +90,7 @@ ng-gateway/
 | :-: | :--- | :---: | :---: | ---: | :--- | :--- |
 | 1 | `ng-gateway-types` | L0 | `false` | ~6,000 | 唯一值与错误真源：`NGValue`、采样三时钟、拓扑核心值对象、`error/` 六大分层领域错误枚举 | 禁 `tokio`, `sea-orm`, `axum`, `http`, `tonic`, `anyhow`, `calamine`, `ByteBudget` |
 | 2 | `ng-gateway-macros` | L0M | `false` | ~1,200 | 独立 `proc-macro = true` Crate：专职承载 **`#[derive(DriverMetadata)]`** 与 `#[metadata(...)]` 过程宏（由 `ng-gateway-spi` 统一重导出；Rust 严禁将 `proc-macro` 混入普通 `rlib` `ng-gateway-spi`） | 禁任何首方运行时/存储/Web 依赖；禁回流旧版 `repository` 自研建表宏 DSL |
-| 3 | `ng-gateway-spi` | L1 | `false` | ~7,500 | 统一内置驱动/插件原生 RPITIT `+ Send` Trait（`SouthwardDriver`/`NorthwardPlugin`/`Connector`）、`dyn`-compatible `ChannelRuntimeHandle` + `MonomorphizedDriverRunner<D>`、监督循环、纯声明式 `UiSchema`（重导出 `ng_gateway_macros::DriverMetadata`）；可选特性：`transport`（原 `southward-transport`）、`pki`（原 `pki`）、`northward-codec`（原 `northward-codec`，采用 `jaq-core 3.1.2`） | 禁 `ffi`/`libloading`, `sea-orm`, `axum`, `calamine`, `rust_xlsxwriter`, `build.rs` AST 哈希 |
+| 3 | `ng-gateway-spi` | L1 | `false` | ~7,500 | 统一内置驱动/插件原生 RPITIT `+ Send` Trait（`SouthwardDriver`/`NorthwardPlugin`/`Connector`）、`dyn`-compatible `ChannelRuntimeHandle` + `MonomorphizedDriverRunner<D>`、监督循环、纯声明式 `UiSchema`（重导出 `ng_gateway_macros::DriverMetadata`）；可选特性：`transport`（原 `southward-transport`）、`pki`（原 `pki`）、`northward-codec`（原 `northward-codec`，采用 `jaq-core 3.2.0`） | 禁 `ffi`/`libloading`, `sea-orm`, `axum`, `calamine`, `rust_xlsxwriter`, `build.rs` AST 哈希 |
 | 4 | `ng-gateway-plugin-sdk` | L1B | **`true`** | ~2,500 | **唯一公开发布 Crate**：封装 `proto/ng/gateway/plugin/v1/*.proto` 预生成代码、`ExternalDriver`/`ExternalPlugin` Trait、UDS 连接、微批缓冲、心跳、可选 `memfd` SPSC 环与优雅退出；宿主通过 `feature = "host"` 零重复复用 | **0 个私有 Workspace 依赖**；禁 `ng-gateway-types`, `ng-gateway-spi`, `sea-orm`, `axum`, `calamine` |
 | 5 | `ng-gateway-common` | L2A | `false` | ~8,000 | 模块化 `settings/`、Tracing 日志中心、`prometheus-client` Metrics、RBAC 策略、**13 个聚合级 Service Port Trait**、`tokio_util::sync::CancellationToken` 生命周期辅助、有效文件日志工具 | 禁 `sea-orm`, `axum`, `actix-*`, `http 0.2`, 任何具体驱动/插件 |
 | 6 | `ng-gateway-storage` | L2B | `false` | ~20,000 | SQLite `WAL + synchronous=FULL` 连接池、标准 `sea-orm-migration`、SeaORM Entity 与全量 CRUD/业务 Repository（合并原 `storage` + 瘦身后 `repository`） | 禁 `axum`, `ng-gateway-core`, `ng-gateway-web`, 旧版自研建表 DSL 宏 |
@@ -446,7 +446,7 @@ sea-query         = { version = "1.0.2", default-features = false, features = ["
 bytes              = { version = "1.12.1", features = ["serde"] }
 byteorder          = "1.5.0"
 serde              = { version = "1.0.229", features = ["derive"] }
-serde_json         = "1.0.154"
+serde_json         = "1.0.158"
 serde_repr         = "0.1.21"
 serde_with         = "3.24.0"
 thiserror          = "2.0.21"
@@ -459,7 +459,7 @@ clap               = { version = "4.6.7", features = ["derive", "env"] }
 config             = { version = "0.15.27", default-features = false, features = ["toml"] }
 chrono             = "0.4.45"
 uuid               = { version = "1.28.0", features = ["v4", "serde"] }
-url                = { version = "2.5.8", features = ["serde"] }
+url                = { version = "2.5.9", features = ["serde"] }
 jsonwebtoken       = { version = "11.1.0", default-features = false, features = ["aws_lc_rs"] }
 rustls             = { version = "0.23.46", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-pki-types   = { version = "1.15.1", default-features = false }
@@ -480,9 +480,9 @@ xsd-schema         = { version = "0.4.1", default-features = false, features = [
 quick-xml          = { version = "0.42.0", default-features = false }
 bitfield-struct    = "0.13.0"
 num_enum           = { version = "0.7.6", default-features = false }
-jaq-core           = { version = "3.1.2", default-features = false }
-jaq-std            = { version = "3.0.4", default-features = false }
-jaq-json           = { version = "2.0.3", default-features = false, features = ["serde_json"] }
+jaq-core           = { version = "3.2.0", default-features = false }
+jaq-std            = { version = "3.0.5", default-features = false }
+jaq-json           = { version = "2.0.4", default-features = false }
 calamine           = "0.26"
 rust_xlsxwriter    = "0.100.0"
 async_zip          = { version = "0.0.19", features = ["tokio", "deflate"] }
@@ -2307,7 +2307,7 @@ hyper-util   = { version = "0.1", features = ["tokio"] }
 prost        = "0.14.4"
 prost-types  = "0.14.4"
 serde        = { version = "1.0.229", features = ["derive"] }
-serde_json   = "1.0.154"
+serde_json   = "1.0.158"
 thiserror    = "2.0.21"
 tokio        = { version = "1.55.1", default-features = false, features = ["sync", "time", "macros"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
@@ -2489,7 +2489,7 @@ breaking:
 
 ### Stage 2（`S2.5`–`S2.9`）：上游 Tokio 切回与 L0/L1/双独立进程直上 `edition = "2024"`（2021+2024 混编）
 
-> 注：Track A（`S2.1`–`S2.4`）同步按 Leaf-First 依次拔除外围 Fork（`jaq 3.1`、`sfio-rustls-config 0.4`、`pulsar`/`rust-ethernet-ip` 去 `ByteBudget`、`async-opcua 0.20.1` 删 7 外围 Fork 并将 10 个 `async-opcua-*` 移出 Workspace Members），不阻塞 Track B 新建 Crate 并行推进。
+> 注：Track A（`S2.1`–`S2.4`）同步按 Leaf-First 依次拔除外围 Fork（`jaq 3.2`、`sfio-rustls-config 0.4`、`pulsar`/`rust-ethernet-ip` 去 `ByteBudget`、`async-opcua 0.20.1` 删 7 外围 Fork 并将 10 个 `async-opcua-*` 移出 Workspace Members），不阻塞 Track B 新建 Crate 并行推进。
 
 | 会话 ID | 任务描述与精确触及路径 | 前置依赖 | 硬性验收命令与量化通过标准 |
 | :--- | :--- | :---: | :--- |

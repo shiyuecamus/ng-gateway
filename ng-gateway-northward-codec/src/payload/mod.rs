@@ -107,10 +107,25 @@ impl Write for PayloadBuffer {
     }
 }
 
-/// Declarative mapping configuration for `mapped_json`.
-///
-/// JSON shape:
-/// - `{ "out.path": "<jmespath expr>", ... }`
+/// Expression language declared explicitly by each mapped payload.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub enum ExprDialect {
+    /// Gateway's bounded jq subset with a single value per output path.
+    #[serde(rename = "jq_v1")]
+    JqV1,
+}
+
+// Serde's default enum decoder also accepts a single-key object for a unit variant.
+impl<'de> Deserialize<'de> for ExprDialect {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "jq_v1" => Ok(Self::JqV1),
+            _ => Err(D::Error::custom("exprDialect must be the string \"jq_v1\"")),
+        }
+    }
+}
+
+/// Ordered mapping from dotted output paths to jq expressions.
 pub type MappedJsonConfig = BTreeMap<String, String>;
 
 /// Declarative uplink payload mode configured per event class.
@@ -132,9 +147,12 @@ pub enum UplinkPayloadConfig {
         #[serde(rename = "includeMeta", default)]
         include_meta: bool,
     },
-    /// Declarative mapping: output a custom JSON object built from pre-compiled JMESPath expressions.
+    /// Build a custom JSON object from activation-compiled jq expressions.
     MappedJson {
-        /// Ordered output-path to JMESPath expression rules.
+        /// Missing and unknown dialects must fail before any expression is interpreted.
+        #[serde(rename = "exprDialect")]
+        expr_dialect: ExprDialect,
+        /// Ordered output paths and their expressions.
         config: MappedJsonConfig,
         /// Explicit whole-mapping resource limits.
         #[serde(default)]
@@ -390,13 +408,11 @@ impl<W: Write> Write for ControlledWriter<'_, W> {
 mod sample_mapping_tests {
     use super::{
         compiled::{CompiledUplinkPayload, CompiledUplinkRoute, UplinkRouteSpec},
-        encode_mapped_output, PayloadBuffer, UplinkEventKind, UplinkPayloadConfig,
+        encode_mapped_output, ExprDialect, PayloadBuffer, UplinkEventKind, UplinkPayloadConfig,
     };
     use crate::mapping::{
-        build_mapping_input,
-        control::MappingControl,
-        dependency::{RootFlags, SampleFilter},
-        CompiledMappedJson, MappedJsonSpec, MappedRule, MappingLimits,
+        build_mapping_input, control::MappingControl, CompiledMappedJson, MappedJsonSpec,
+        MappedRule, MappingLimits,
     };
     use chrono::Utc;
     use ng_gateway_models::{
@@ -523,11 +539,11 @@ mod sample_mapping_tests {
             rules: vec![
                 MappedRule {
                     out_path: "all".into(),
-                    expr: "data.Telemetry.values".into(),
+                    expr: ".data.Telemetry.values".into(),
                 },
                 MappedRule {
                     out_path: "selected".into(),
-                    expr: "data.Telemetry.values[?valueType == `9`].value".into(),
+                    expr: "[.data.Telemetry.values[] | select(.valueType == 9) | .value]".into(),
                 },
             ],
             limits: MappingLimits::default(),
@@ -542,7 +558,7 @@ mod sample_mapping_tests {
     }
 
     #[test]
-    fn ast_dependency_pruning_and_conservative_fallback_match_full_evaluation_exactly(
+    fn delivery_view_and_canonical_input_agree_on_paths_projections_and_aggregates(
     ) -> Result<(), Box<dyn Error>> {
         let now = Utc::now();
         let samples = vec![
@@ -561,83 +577,57 @@ mod sample_mapping_tests {
         let view = DeliveryView::from_data(&data);
         let control = MappingControl::default();
 
-        // 1. Pruned case: selects only `temp` and `energy` by `pointKey`, plus `device.name`.
-        let pruned_spec = MappedJsonSpec {
+        let temperature = r#"[.data.Telemetry.values[] | select(.pointKey == "temp") | .value][0]"#;
+        let spec = MappedJsonSpec {
             rules: vec![
                 MappedRule {
                     out_path: "dev".into(),
-                    expr: "device.name".into(),
+                    expr: ".device.name".into(),
                 },
                 MappedRule {
                     out_path: "t".into(),
-                    expr: "data.Telemetry.values[?pointKey=='temp'].value | [0]".into(),
+                    expr: temperature.into(),
                 },
                 MappedRule {
                     out_path: "e".into(),
-                    expr: "data.Telemetry.values[?pointKey=='energy'].value | [0]".into(),
+                    expr:
+                        r#"[.data.Telemetry.values[] | select(.pointKey == "energy") | .value][0]"#
+                            .into(),
                 },
-            ],
-            limits: MappingLimits::default(),
-        };
-        let pruned = CompiledMappedJson::compile(&pruned_spec, &control)?;
-        assert!(!pruned.dependency().needs_all_roots);
-        assert!(pruned.dependency().roots.contains(RootFlags::DEVICE));
-        assert!(pruned.dependency().roots.contains(RootFlags::DATA));
-        assert!(!pruned.dependency().roots.contains(RootFlags::APP));
-        match &pruned.dependency().telemetry_values {
-            SampleFilter::Selected { keys, .. } => {
-                assert_eq!(keys.len(), 2);
-                assert!(keys.contains("temp"));
-                assert!(keys.contains("energy"));
-            }
-            other => panic!("expected pruned Selected filter, got {other:?}"),
-        }
-        let direct_pruned = pruned.apply_delivery_view("kafka", 1, "app", view, &control)?;
-        let legacy_input = build_mapping_input(
-            "kafka",
-            1,
-            "app",
-            &data,
-            &MappingLimits::default(),
-            &control,
-        )?;
-        let legacy_pruned = pruned.apply(&legacy_input, &control)?;
-        assert_eq!(direct_pruned, legacy_pruned);
-        assert_eq!(direct_pruned["e"], i128::MIN.to_string());
-
-        // 2. Conservative fallback cases (`length`, wildcard `[*]`, root `@`): must NOT prune!
-        let fallback_spec = MappedJsonSpec {
-            rules: vec![
                 MappedRule {
                     out_path: "count".into(),
-                    expr: "length(data.Telemetry.values)".into(),
+                    expr: ".data.Telemetry.values | length".into(),
                 },
                 MappedRule {
                     out_path: "allKeys".into(),
-                    expr: "data.Telemetry.values[*].pointKey".into(),
+                    expr: "[.data.Telemetry.values[].pointKey]".into(),
                 },
                 MappedRule {
                     out_path: "rootKeys".into(),
-                    expr: "length(keys(@))".into(),
+                    expr: "keys | length".into(),
                 },
             ],
             limits: MappingLimits::default(),
         };
-        let fallback = CompiledMappedJson::compile(&fallback_spec, &control)?;
-        assert!(fallback.dependency().needs_all_roots);
-        assert_eq!(fallback.dependency().telemetry_values, SampleFilter::All);
-        let direct_fallback = fallback.apply_delivery_view("kafka", 1, "app", view, &control)?;
-        let legacy_fallback = fallback.apply(&legacy_input, &control)?;
-        assert_eq!(direct_fallback, legacy_fallback);
-        assert_eq!(direct_fallback["count"], 5);
-
-        // 3. Activation-time route compilation: compiles ONCE, folds static app constants!
-        let budget = ByteBudget::try_new(1024 * 1024)?;
-        let mut cfg = BTreeMap::new();
-        cfg.insert(
-            "t".to_string(),
-            "data.Telemetry.values[?pointKey=='temp'].value | [0]".to_string(),
+        let mapping = CompiledMappedJson::compile(&spec, &control)?;
+        let canonical = build_mapping_input("kafka", 1, "app", &data, &spec.limits, &control)?;
+        let output = mapping.apply_delivery_view("kafka", 1, "app", view, &control)?;
+        assert_eq!(output, mapping.apply(&canonical, &control)?);
+        assert_eq!(output["dev"], "dev-7");
+        assert_eq!(output["t"], 23.5);
+        assert_eq!(output["e"], i128::MIN.to_string());
+        assert_eq!(output["count"], 5);
+        assert_eq!(
+            output["rootKeys"],
+            canonical.as_object().ok_or("missing root object")?.len()
         );
+        assert_eq!(
+            output["allKeys"],
+            serde_json::json!(["temp", "pressure", "counter", "energy", "quote\"key"])
+        );
+
+        let budget = ByteBudget::try_new(1024 * 1024)?;
+        let cfg = BTreeMap::from([("t".to_owned(), temperature.to_owned())]);
         let route = CompiledUplinkRoute::compile(
             42,
             "my-app",
@@ -648,6 +638,7 @@ mod sample_mapping_tests {
                 topic: "ng.{{plugin_type}}.{{app_id}}.{{event_kind}}",
                 key: "{{app_name}}:{{device_id}}",
                 payload: &UplinkPayloadConfig::MappedJson {
+                    expr_dialect: ExprDialect::JqV1,
                     config: cfg,
                     limits: MappingLimits::default(),
                 },

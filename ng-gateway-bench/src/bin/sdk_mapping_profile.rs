@@ -23,10 +23,10 @@ const WARMUP: usize = 8;
 fn main() -> Result<(), Box<dyn Error>> {
     let control = MappingControl::default();
     let spec = MappedJsonSpec::from(BTreeMap::from([
-        ("device".to_owned(), "device.id".to_owned()),
+        ("device".to_owned(), ".device.id".to_owned()),
         (
             "observations".to_owned(),
-            "length(data.Telemetry.values)".to_owned(),
+            ".data.Telemetry.values | length".to_owned(),
         ),
     ]));
     let mut output = BufWriter::new(io::stdout().lock());

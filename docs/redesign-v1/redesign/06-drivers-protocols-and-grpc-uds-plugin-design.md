@@ -15,7 +15,7 @@
 2. **公共传输层严重缺位（657 LOC）与 9,873 LOC 手写 `metadata.rs`**：5 个驱动逐行复制粘贴 `Guarded<T>`，2 个仪表驱动各自重写 `MeterBus`，近万行手写 UI Schema 与强类型配置严重漂移；
 3. **高发工业现场 P0/P1 互操作与可用性硬伤**：Modbus RTU 拒配 `8N1`、String `CDAB` 字序倒序、TCP 假并发与逐 tick 堆分配；OPC UA 单坏点拖垮整通道；RS-485 单电/水表超时销毁整条串口；EtherNet/IP 锁死 504B 吞吐降 7× 且单 Tag 错拆连接池；DNP3 单通道锁死单从站且吞断连事件；
 4. **IEC 61850 离线标准编译器内嵌运行时与 `libpcap` C 绑定**：12.8k NSD 编译器 + 1 MiB 嵌入 XSD + 启动 18 次自 fork 探针绑架主网关，并导致无付费 `.nsd` 的普通变电站完全无法启用 GOOSE；
-5. **边缘降噪与北向运行态隔离缺失**：全仓缺乏数值死区与最小/最大上报间隔；ThingsBoard 将超高频 MQTT Checkpoint 经 Base64 分块塞入 `DELETE+EXTRA` 主配置库阻塞全网关写入；`mapped_json` 绑死陈旧 `third-party/jmespath` Fork。
+5. **边缘降噪与北向运行态隔离缺失**：全仓缺乏数值死区与最小/最大上报间隔；ThingsBoard 将超高频 MQTT Checkpoint 经 Base64 分块塞入 `DELETE+EXTRA` 主配置库阻塞全网关写入；重构基线中的 `mapped_json` 依赖本地 JMESPath 分支，S2.1 已将它移除。
 
 本旗舰设计文档严格锁定并落地以下 **10 项不可偏离的核心架构决议**：
 
@@ -29,7 +29,7 @@
 | **D6** | **10 南向 + 4 北向精准修复** | 定向根治 Modbus/OPC UA/DLT645/CJT188/EtherNet-IP/DNP3/MC/S7/IEC104/OPC UA Server/ThingsBoard/Kafka/Pulsar 全量 P0/P1 缺陷；`third-party/dnp3` 暂维持现状（仅剥离 `ByteBudget`） | 现场 8N1、RS-485 多表断电隔离、OPC UA 单坏点隔离、EtherNet/IP 7× 提速、Modbus TCP/MC 4E 真并发全面打通 |
 | **D7** | **边缘降噪与范围护栏** | 在 `SoA + Seqlock` 写入层统一实现**数值死区（Absolute/Percent）+ 最小/最大上报间隔**，一次实现赋能全 10 驱动；**明确不额外纳入**上行坏值策略与状态字位提取 | 模拟量高频微抖降噪 75%–92%；严守架构简洁边界，防止过度设计回潮 |
 | **D8** | **IEC 61850 离线解耦与纯 Rust GOOSE** | `ng-gateway-xsd`（764 KiB SCL XSD）+ 12.8k NSD 编译器整体迁入离线 CLI **`ng-iec61850-lint`**；主网关保留 `.icd/.scd/.cid` 解析建点与全量在线通信；GOOSE 纯 SCL 投运（`Shape::from_declared`、`publisher_mac` 可选、MMS 校准可选）+ Linux 切换**纯 Rust `AF_PACKET`**（`protocol=0` 先装含 `SKF_AD_PKTTYPE`+`SKF_AD_VLAN_TAG_PRESENT`+`802.1Q/802.1ad` 的 BPF 再 `bind`，Wire Tap 还原 4B VLAN 头）；大绑定表迁出至独立 **`iec61850_channel_binding`** 表（`report_source` / `goose_source`） | 主网关零 `xsd-schema`、零启动 18 次自 fork、零 `libpcap0.8-dev` C 依赖；彻底废除 `retained_driver_fields`；普通变电站 30 秒开箱投运 GOOSE |
-| **D9** | **北向升级与 Checkpoint 解耦** | `mapped_json` 删 `third-party/jmespath` Fork 升级 **`jaq-core 3.1.2 + jaq-std 3.0.4 + jaq-json 2.0.3`**（真实 3.x API + 编译期禁用递归死循环防 CPU DoS）；保留完整 15 字段语义遥测载荷（不默认提供轻量标量 JSON）；OPC UA Server 补齐 Username/Password 与 X.509 认证（无安全端点不强制只读）；ThingsBoard Checkpoint 剥离主库至独立 `mqtt_checkpoint.bin`（`AutoResetCleanSession` 自愈）；在 `ng-gateway-spi` 显式补齐文档 13 全部 P2 预留挂点 | ThingsBoard 单次 checkpoint 延迟从 50–200ms 降至 `<0.2ms` 且 0 主库写锁；通用 MQTT v5/Sparkplug B、Store-and-Forward 与 `rskafka` 100% 零断链预留（详见文档 13） |
+| **D9** | **北向升级与 Checkpoint 解耦** | S2.1 的 `mapped_json` 已采用 `jaq-core 3.2.0`、`jaq-std 3.0.5` 和 `jaq-json 2.0.4`，强制指定 `jq_v1`；保留完整 15 字段语义遥测载荷（不默认提供轻量标量 JSON）；OPC UA Server 补齐 Username/Password 与 X.509 认证（无安全端点不强制只读）；ThingsBoard Checkpoint 剥离主库至独立 `mqtt_checkpoint.bin`（`AutoResetCleanSession` 自愈）；在 `ng-gateway-spi` 显式补齐文档 13 全部 P2 预留挂点 | ThingsBoard 单次 checkpoint 延迟从 50–200ms 降至 `<0.2ms` 且 0 主库写锁；通用 MQTT v5/Sparkplug B、Store-and-Forward 与 `rskafka` 100% 零断链预留（详见文档 13） |
 | **D10** | **凭证全链路密文防护** | 全部驱动/插件配置中的密码、Token、私钥口令统一使用 `ng-gateway-types::EncryptedSecret`，全仓唯一密文线缆格式锁定为 **`$enc:v1:aes256gcm:<key_id>:<b64url(nonce_12B||ct||tag_16B)>`**，AAD 绑定**逻辑稳定 `uid`** 与 RFC 6901 / 数组通配指针（如 `/users/*/password`）+ `"********"` 哨兵 | 消灭 SQLite 明文凭据，支持数组嵌套凭据、快照原地/重建回滚零解密失败，前后端编辑自动回填保原且绝不回传明文 |
 
 ---
@@ -61,7 +61,7 @@ transport = ["dep:socket2", "dep:tokio-serial", "dep:tokio-util"]
 # Shared PEM / X.509 / CRL helpers migrated from legacy ng-gateway-pki.
 # Enabled only by opcua, opcua-server, iec61850, thingsboard, dnp3, and ng-gateway-web.
 pki = ["dep:rustls-pki-types", "dep:pem-rfc7468", "dep:x509-parser", "dep:rcgen"]
-# Streaming JSON semantic encoder + jaq-core 3.1.2 (+ jaq-std 3.0.4 + jaq-json 2.0.3) mapped_json engine.
+# Streaming JSON semantic encoder + jaq-core 3.2.0 (+ jaq-std 3.0.5 + jaq-json 2.0.4) mapped_json engine.
 # Enabled only by northward plugins (kafka, pulsar, and future P2 mqtt5).
 northward-codec = ["dep:jaq-core", "dep:jaq-json", "dep:jaq-std", "dep:itoa", "dep:ryu"]
 ```
@@ -1137,7 +1137,7 @@ pub struct EncodedPayload {
 
 /// Unified encoder trait decoupling payload serialization from transport/topic routing (Document 13 R-06).
 ///
-/// Phase 1 implements `SemanticJsonEncoder` and `MappedJsonEncoder` (`jaq-core 3.1.2`);
+/// Phase 1 implements `SemanticJsonEncoder` and `MappedJsonEncoder` (`jaq-core 3.2.0`);
 /// Phase 2 adds `ProtobufV1Encoder` and `SparkplugBEncoder` under the exact same contract.
 pub trait UplinkEncoder: Send + Sync + 'static {
     /// Encode one columnar telemetry/attribute/lifecycle batch into `EncodedPayload`.
@@ -1148,41 +1148,8 @@ pub trait UplinkEncoder: Send + Sync + 'static {
     ) -> NorthwardResult<EncodedPayload>;
 }
 
-/// Open tagged uplink payload configuration schema (Document 13 R-08).
-///
-/// Adding P2 `ProtobufV1` / `SparkplugB` variants preserves 100% JSON schema forward stability.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum UplinkPayloadConfig {
-    /// Full 15-field semantic JSON envelope (Phase 1 default).
-    EnvelopeJson,
-    /// Structured key-value JSON with optional metadata fields.
-    Kv { include_meta: bool },
-    /// Timeseries row array JSON.
-    TimeseriesRows { include_meta: bool },
-    /// Declarative `jaq-core 3.1.2` JSON remapping with explicit dialect version guard.
-    MappedJson(MappedJsonConfig),
-}
-
-/// Explicit dialect tag preventing legacy JMESPath expressions from silently mis-evaluating under `jaq`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExprDialect {
-    /// `jaq-core 3.1.2` (`jq` syntax, safe bounded subset).
-    #[default]
-    JqV1,
-}
-
-/// Configuration payload for `UplinkPayloadConfig::MappedJson`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MappedJsonConfig {
-    /// Explicit expression dialect marker (`jq_v1`).
-    #[serde(default)]
-    pub expr_dialect: ExprDialect,
-    /// Output dotted path -> `jq` expression mapping table.
-    pub mappings: std::collections::BTreeMap<String, String>,
-}
+// S2.7 must preserve the S2.1 tagged payload schema, including the required
+// exprDialect field next to config for mapped_json.
 
 /// Per-app delivery durability policy persisted in `app.queue_policy` JSON (Document 13 R-05 / R-12).
 ///
@@ -1571,378 +1538,58 @@ fn mark_batch_points_fault(
 
 ---
 
-#### 3. Kafka / Pulsar 与 `ng-gateway-spi::northward-codec`（`mapped_json` 升级 `jaq-core 3.1.2`）
+#### 3. Kafka 与 Pulsar 的 `mapped_json` 映射
 
-1. **保留完整 15 字段语义遥测载荷（锁定决策）**：
-   - 高频遥测默认编码模式（`EnvelopeJson` / `Kv` / `TimeseriesRows`）**100% 保留完整 15 字段语义结构**（`value`、`quality_validity`、`freshness`、`source_time`、`received_time`、`raw_quality`、`time_quality` 等），**不默认提供轻量标量 JSON 模式**；性能优化由文档 07 的 `FastSemanticJsonWriter`（复用 `BytesMut` + `itoa`/`ryu` + 秒级 RFC3339 缓存）实现 ~11× 编码提速。
-2. **`mapped_json` 彻底卸载 `third-party/jmespath` Fork，升级纯 Rust `jaq-core 3.1.2 + jaq-std 3.0.4 + jaq-json 2.0.3`**：
-   - **现网痛点**：[ng-gateway-northward-codec/src/payload/mod.rs#L130-L145](../../../ng-gateway-northward-codec/src/payload/mod.rs#L130-L145) 强依赖维护停滞且被 `ByteBudget` 魔改的 `third-party/jmespath`，且缺乏复杂数组过滤/条件分支/数值运算能力。
-   - **精确 3.x 依赖配对锁定（不可混用 2.x 子包）**：
-     ```toml
-     [workspace.dependencies]
-     jaq-core = { version = "3.1.2", default-features = false }
-     jaq-std  = { version = "3.0.4", default-features = false }
-     jaq-json = { version = "2.0.3", default-features = false, features = ["serde_json"] }
-     ```
-   - **新引擎核心架构**（位于 `crates/ng-gateway-spi/src/northward_codec/mapped_json.rs`，同时作为文档 13 R-07 的可复用 `CompiledJaqFilter` 公共组件）：
-     - **真实 `jaq-core 3.1.2` 编译与求值 API**：3.x 已移除 2.x 的 `RcIter` 传参模式，`Loader` 必须串联 **`jaq_core::defs().chain(safe_jaq_std_defs()).chain(jaq_json::defs())`**，`Compiler` 串联 **`jaq_core::funs().chain(safe_jaq_std_funs()).chain(jaq_json::funs())`**；求值时构造 `Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]))`，通过 `filter.id.run((ctx, input)).map(unwrap_valr)` 执行（编译错误在保存配置时即被拦截返回 `422`）；
-     - **纯路径直投 Fast Path**：编译阶段自动识别常见简单路径（如 `.device_name`、`.ts_ms`、`.values.temp.value`），绕过 `jaq` 虚拟机直接以预解析字段切片 `SmallVec<[Arc<str>; 4]>` 零分配提取，复杂表达式才进入 `jaq-core` 字节码解释器；
-     - **双层防 CPU / 内存 DoS 硬护栏（根治死循环卡死 Tokio Worker！）**：
-       1. **编译期安全子集裁剪（零运行时开销）**：由于 `jaq-core` 无内置步数计费中断器，构建 `Loader` / `Compiler` 时必须显式剔除无界循环与递归原语（禁用 **`while`、`until`、`repeat`、`recurse`**），并在编译期 AST/词法静态扫描拒绝用户自定义 `def`（杜绝 `def f: f; f` 自递归）以及超大 `range` 生成；
-       2. **输出规模 + 独立有界超时池兜底**：对每一条规则限制最大输出条目数（`max_output_items = 1` 或多输出上限）与最终 JSON 总字节上限（`max_output_bytes`）；对包含复杂管道/迭代的非常规表达式提供可选有界超时执行边界（独立有界阻塞求值池 + `eval_timeout_ms`，默认 `50ms`），彻底杜绝任意用户配置卡死主 Tokio Worker；
-     - **方言版本防误算**：配合 `MappedJsonConfig.expr_dialect = ExprDialect::JqV1`，启动加载缺失该标记的历史配置时显式提示 `422` 迁移而非静默按错误语法求值。
+**S2.1 已在 [ng-gateway-northward-codec](../../../ng-gateway-northward-codec/src/mapping/mod.rs) 原位迁移至 jq。** 根 [Cargo.lock](../../../Cargo.lock) 锁定 `jaq-core 3.2.0`、`jaq-std 3.0.5`、`jaq-json 2.0.4`、`serde_json 1.0.158` 和 `url 2.5.9`。三个 jaq 包均禁用默认特性，依赖选择和迁移对照见[文档 09 §3.2.7](09-third-party-fork-elimination-and-crate-adoption.md)。
 
-```rust
-//! Pre-compiled `jaq-core 3.1.2` (+ `jaq-std 3.0.4` + `jaq-json 2.0.3`) mapped_json engine.
-//!
-//! - Uses genuine `jaq-core 3.1.2` 3.x API (`data::JustLut<Val>`, `Vars::new([])`, `unwrap_valr`).
-//! - Blocks unbounded loops/recursion (`while`, `until`, `repeat`, `recurse`, custom `def`) at
-//!   compile time and enforces output-item / output-byte / timeout limits against CPU & memory DoS.
-//! - Zero `unwrap()` / `expect()`.
+本阶段保留 `CompiledUplinkPlan::compile` 与 `DownlinkRouteTable::compile` 的 `&ByteBudget` 参数。新建 SPI 属于 S2.7，插件调度与生命周期重构留到 S3.5，剩余 `ByteBudget` 在 S4.7 清退。
 
-use jaq_core::{
-    data,
-    load::{Arena, File, Loader},
-    unwrap_valr, Compiler, Ctx, Filter, Native, Vars,
-};
-use jaq_json::Val;
-use ng_gateway_types::error::{NorthwardError, NorthwardResult};
-use smallvec::SmallVec;
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+##### 配置与迁移
 
-/// Disallowed recursive/unbounded `jaq` standard definitions stripped at compile time
-/// to prevent infinite-loop CPU DoS (`while(true; . + 1)`, `until(false; .)`, `repeat(.)`).
-const FORBIDDEN_JQ_IDENTIFIERS: &[&str] = &[
-    "while", "until", "repeat", "recurse", "recurse_down", "def",
-];
+[上行](../../../ng-gateway-northward-codec/src/payload/mod.rs)和[下行](../../../ng-gateway-northward-codec/src/downlink.rs)的 `MappedJson` 变体都显式声明 `#[serde(rename = "exprDialect")]`。仅接受字符串 `"jq_v1"`，缺失或未知值直接拒绝。缺少 `exprDialect` 的存量配置不支持原位热编辑，须通过受控重建或离线迁移逐条改写为 jq 表达式并补齐 `"exprDialect": "jq_v1"`。以下 `payload` 可用于遥测上行。
 
-/// Execution limits preventing runaway jq expressions from exhausting worker CPU or memory.
-#[derive(Clone, Copy, Debug)]
-pub struct MappedJsonLimits {
-    /// Maximum serialized output JSON size in bytes per encoded event.
-    pub max_output_bytes: usize,
-    /// Maximum number of declarative output mapping rules per event kind.
-    pub max_rules: usize,
-    /// Maximum items an expression iterator may yield before fan-out rejection.
-    pub max_output_items: usize,
-    /// Soft wall-clock budget across all rules of a single event evaluation (default 50 ms).
-    pub eval_timeout: Duration,
-}
-
-impl Default for MappedJsonLimits {
-    fn default() -> Self {
-        Self {
-            max_output_bytes: 512 * 1024,
-            max_rules: 256,
-            max_output_items: 64,
-            eval_timeout: Duration::from_millis(50),
-        }
-    }
-}
-
-/// Reusable single-expression `jaq-core 3.1.2` compiled filter (Document 13 R-07 `CompiledJaqFilter`).
-pub struct CompiledJaqFilter {
-    filter: Filter<Native<Val>>,
-    max_output_items: usize,
-}
-
-impl CompiledJaqFilter {
-    /// Compile one `jq` expression against the bounded DoS-safe `jaq-core 3.1.2` standard library.
-    pub fn compile(expr: &str, max_output_items: usize) -> NorthwardResult<Self> {
-        validate_safe_jq_subset(expr)?;
-
-        // Strip unbounded loop/recursion definitions (`while`, `until`, `repeat`, `recurse`)
-        // from `jaq_std::defs()` while retaining core arithmetic, object, string, and array helpers.
-        let safe_std_defs = jaq_std::defs()
-            .into_iter()
-            .filter(|def| !FORBIDDEN_JQ_IDENTIFIERS.contains(&def.name));
-        let defs = jaq_core::defs()
-            .chain(safe_std_defs)
-            .chain(jaq_json::defs());
-
-        let safe_std_funs = jaq_std::funs()
-            .into_iter()
-            .filter(|(name, _, _)| !FORBIDDEN_JQ_IDENTIFIERS.contains(name));
-        let funs = jaq_core::funs()
-            .chain(safe_std_funs)
-            .chain(jaq_json::funs());
-
-        let arena = Arena::default();
-        let modules = Loader::new(defs)
-            .load(&arena, File { code: expr, path: () })
-            .map_err(|errs| NorthwardError::ConfigurationError {
-                message: format!("invalid jq expression: {} syntax error(s)", errs.len()),
-            })?;
-
-        let filter = Compiler::default()
-            .with_funs(funs)
-            .compile(modules)
-            .map_err(|errs| NorthwardError::ConfigurationError {
-                message: format!("failed to compile jq expression: {} error(s)", errs.len()),
-            })?;
-
-        Ok(Self {
-            filter,
-            max_output_items: max_output_items.max(1),
-        })
-    }
-
-    /// Evaluate the compiled filter and enforce single-value / bounded fan-out output.
-    pub fn apply_single(&self, input: Val) -> NorthwardResult<serde_json::Value> {
-        let ctx = Ctx::<data::JustLut<Val>>::new(&self.filter.lut, Vars::new([]));
-        let mut out = self.filter.id.run((ctx, input)).map(unwrap_valr);
-
-        let Some(first_res) = out.next() else {
-            return Ok(serde_json::Value::Null);
-        };
-        let first = first_res.map_err(|err| {
-            NorthwardError::SerializationError(format!("jq runtime evaluation error: {err}"))
-        })?;
-
-        // Guard against Cartesian fan-out generators such as `range(0; 1000000)`.
-        if out.take(self.max_output_items).count() >= self.max_output_items {
-            return Err(NorthwardError::SerializationError(format!(
-                "jq expression fan-out exceeded max_output_items ({})",
-                self.max_output_items
-            )));
-        }
-
-        Ok(serde_json::Value::from(first))
-    }
-}
-
-/// Pre-compiled projection strategy for a single output key path.
-enum CompiledExpr {
-    /// Zero-VM direct path lookup (e.g. `.device.name` or `.values.temp.value`).
-    DirectPath(SmallVec<[Arc<str>; 4]>),
-    /// Full compiled `jaq-core 3.1.2` safe-subset bytecode filter.
-    JaqFilter(CompiledJaqFilter),
-}
-
-/// Immutable, thread-safe compiled mapping plan cached for the lifetime of an app revision.
-pub struct CompiledMappedJsonPlan {
-    rules: Vec<(SmallVec<[Arc<str>; 4]>, CompiledExpr)>,
-    limits: MappedJsonLimits,
-}
-
-impl CompiledMappedJsonPlan {
-    /// Compile and validate all declarative `out.path -> jq_expr` rules at configuration time.
-    pub fn compile(
-        config: &BTreeMap<String, String>,
-        limits: MappedJsonLimits,
-    ) -> NorthwardResult<Self> {
-        if config.len() > limits.max_rules {
-            return Err(NorthwardError::ConfigurationError {
-                message: format!(
-                    "mapped_json rule count {} exceeds limit {}",
-                    config.len(),
-                    limits.max_rules
-                ),
-            });
-        }
-
-        let mut rules = Vec::with_capacity(config.len());
-        for (out_path, expr) in config {
-            let target_segments = parse_output_path(out_path)?;
-            let compiled = if let Some(direct) = try_parse_direct_path(expr) {
-                CompiledExpr::DirectPath(direct)
-            } else {
-                CompiledExpr::JaqFilter(CompiledJaqFilter::compile(expr, limits.max_output_items)?)
-            };
-            rules.push((target_segments, compiled));
-        }
-
-        Ok(Self { rules, limits })
-    }
-
-    /// Evaluate all pre-compiled rules against the semantic event JSON root.
-    ///
-    /// For untrusted or deeply nested user expressions, callers may execute this method
-    /// on a dedicated bounded blocking pool wrapped with `tokio::time::timeout(self.limits.eval_timeout, ...)`.
-    pub fn evaluate(&self, root: &serde_json::Value) -> NorthwardResult<serde_json::Value> {
-        let started = Instant::now();
-        let has_vm_rules = self
-            .rules
-            .iter()
-            .any(|(_, expr)| matches!(expr, CompiledExpr::JaqFilter(_)));
-        let jaq_root = if has_vm_rules {
-            Some(Val::from(root.clone()))
-        } else {
-            None
-        };
-
-        let mut out = serde_json::Map::with_capacity(self.rules.len());
-
-        for (segments, expr) in &self.rules {
-            if started.elapsed() > self.limits.eval_timeout {
-                return Err(NorthwardError::SerializationError(format!(
-                    "mapped_json evaluation exceeded timeout {:?}",
-                    self.limits.eval_timeout
-                )));
-            }
-            let projected = match expr {
-                CompiledExpr::DirectPath(path) => lookup_direct_path(root, path),
-                CompiledExpr::JaqFilter(compiled) => {
-                    let input = jaq_root
-                        .as_ref()
-                        .cloned()
-                        .unwrap_or_else(|| Val::from(root.clone()));
-                    compiled.apply_single(input)?
-                }
-            };
-            insert_nested_path(&mut out, segments, projected)?;
-        }
-
-        let result = serde_json::Value::Object(out);
-        let serialized_len = serde_json::to_vec(&result)
-            .map_err(|err| NorthwardError::SerializationError(err.to_string()))?
-            .len();
-        if serialized_len > self.limits.max_output_bytes {
-            return Err(NorthwardError::SerializationError(format!(
-                "mapped_json output ({serialized_len} bytes) exceeded max_output_bytes ({})",
-                self.limits.max_output_bytes
-            )));
-        }
-        Ok(result)
-    }
-}
-
-/// Static token-level pre-check rejecting forbidden recursive/loop constructs (`def`, `while`,
-/// `until`, `repeat`, `recurse`) outside string literals before compilation.
-fn validate_safe_jq_subset(expr: &str) -> NorthwardResult<()> {
-    let bytes = expr.as_bytes();
-    let mut i = 0usize;
-    let mut in_string = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &expr[start..i];
-            if FORBIDDEN_JQ_IDENTIFIERS.contains(&ident) {
-                return Err(NorthwardError::ConfigurationError {
-                    message: format!(
-                        "forbidden recursive/unbounded jq construct '{ident}' is disabled for CPU DoS protection"
-                    ),
-                });
-            }
-            continue;
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-fn parse_output_path(path: &str) -> NorthwardResult<SmallVec<[Arc<str>; 4]>> {
-    let mut segs = SmallVec::new();
-    for part in path.split('.') {
-        if part.is_empty() {
-            return Err(NorthwardError::ConfigurationError {
-                message: format!("mapped_json output path '{path}' contains empty segment"),
-            });
-        }
-        segs.push(Arc::from(part));
-    }
-    if segs.is_empty() {
-        return Err(NorthwardError::ConfigurationError {
-            message: "mapped_json output path must not be empty".to_owned(),
-        });
-    }
-    Ok(segs)
-}
-
-fn try_parse_direct_path(expr: &str) -> Option<SmallVec<[Arc<str>; 4]>> {
-    let trimmed = expr.trim();
-    let rest = trimmed.strip_prefix('.')?;
-    if rest.is_empty() {
-        return None;
-    }
-    let mut segs = SmallVec::new();
-    for part in rest.split('.') {
-        if part.is_empty()
-            || !part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return None;
-        }
-        segs.push(Arc::from(part));
-    }
-    Some(segs)
-}
-
-fn lookup_direct_path(root: &serde_json::Value, path: &[Arc<str>]) -> serde_json::Value {
-    let mut cur = root;
-    for seg in path {
-        match cur.get(seg.as_ref()) {
-            Some(next) => cur = next,
-            None => return serde_json::Value::Null,
-        }
-    }
-    cur.clone()
-}
-
-fn insert_nested_path(
-    root: &mut serde_json::Map<String, serde_json::Value>,
-    segments: &[Arc<str>],
-    value: serde_json::Value,
-) -> NorthwardResult<()> {
-    let Some((last, parents)) = segments.split_last() else {
-        return Ok(());
-    };
-    let mut cursor = root;
-    for parent in parents {
-        let entry = cursor
-            .entry(parent.as_ref().to_owned())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        cursor = entry
-            .as_object_mut()
-            .ok_or_else(|| NorthwardError::ConfigurationError {
-                message: format!("mapped_json path conflict at segment '{parent}'"),
-            })?;
-    }
-    cursor.insert(last.as_ref().to_owned(), value);
-    Ok(())
+```json
+{
+  "mode": "mapped_json",
+  "exprDialect": "jq_v1",
+  "config": {
+    "device": ".device.name",
+    "temperature": "[.data.Telemetry.values[] | select(.pointKey == \"temp\") | .value][0]"
+  },
+  "limits": { "evalTimeoutMs": 50 }
 }
 ```
 
-#### JMESPath → `jaq`（jq）平滑迁移速查表（零兼容壳，随发布说明交付运维）
+`config` 仍为输出路径到表达式的映射表。下行可额外配置同级 `filter`。[Kafka](../../../ng-gateway-northward/kafka/src/metadata.rs) 和 [Pulsar](../../../ng-gateway-northward/pulsar/src/metadata.rs) 上下行四个 `mapped_json` 表单分支为新建配置预填必填枚举 `jq_v1`。服务端不设方言默认值，也不根据表达式猜测方言。
 
-| 常见映射意图 | 旧 JMESPath 语法（废弃） | 新 `jaq-core 3.1.2`（jq）语法 | 是否命中 DirectPath Fast Path |
+##### 编译、求值与输出
+
+1. **输入与投影。** `build_mapping_input` 保持 `boot_contract`、`event_kind`、`ts_ms`、`app`、`device`、`data` 的规范形状。简单标识符路径如 `.device.name` 编译为 `DirectPath`，直接逐段查值，缺失字段或空值返回 `null`。在非空标量或数组上访问命名字段会返回求值错误，与 jq 一致。复杂规则复用编译好的过滤器，同一事件按需构造一次 jaq 输入。
+2. **语义隔离。** 遥测、属性上行把映射结果置于 `MappedSampleEnvelope.mapped`。原始样本的 15 个字段、设备及属性作用域由 `samples` 保留，`sampleContract` 由 SDK 给出。映射路径只能写入 `mapped` 内部。其他上行模式继续使用各自的语义编码器。
+3. **单值契约。** 每条规则恰好写入一个 JSON 值。缺失字段和显式 `null` 均为一个值。空流（如 `empty`）在严格模式报 `MappingError::Eval`，仅 `apply_lossy` 对普通求值错误写入 `null`。取得第二个值立即报 `MappingError::Limit`，两种模式均拒绝。最多调用两次 `next()`，不遍历剩余结果，也不忽略后续求值错误。多个元素须显式构造数组 `[...]`。
+4. **下行交付。** codec 出口的 `Command.params` 和 `ServerRpcResponse.result` 保持普通 JSON 对象的语义，`WritePoint.value` 仍须匹配声明的标量类型。任一路由产生多值，或显式过滤器（`Key`、`Property`、`JsonPointer`）命中后映射或事件解码失败，均立即返回错误，只有未命中、窄路由输入预准入失败等未确定事件归属的情形才允许回退。映射层始终传播取消、超时和分配失败。Kafka、Pulsar 消费端仍按现有确认与丢弃策略处理错误，纯 RPC 观测路由的显式策略保持不变。
+
+##### 同步求值的三道防线
+
+- **编译期安全子集。** [jq 编译器](../../../ng-gateway-northward-codec/src/mapping/jq.rs) 按名称和参数个数限制用户调用，单独装载必要的库依赖。`validate_safe_jq_subset` 旧示例会跳过整个字符串，从而漏检 `"\(def f: f; f)"` 和 `"\(while(true; .))"`。词法阶段须识别 `#` 行注释及嵌套插值，并在进入递归解析前限制深度。解析后遍历用户 AST 的插值表达式、参数、对象键值、路径索引与切片边界。拒绝用户 `def`、`..`、`reduce`、`foreach`、`label`、嵌套迭代和会形成笛卡尔积的流组合。普通字面量 `"while"`、`"def"` 可用。标准库内部实现不套用用户 AST 限制。
+- **规模限制。** `MappingLimits` 采用 camelCase 并拒绝未知字段。默认 `maxRules = 256`，`maxExpressionBytes = 65536` 同时限制单条表达式及整组表达式与输出路径的总字节数。`maxDepth = 64`（允许 1 至 128），`maxValueNodes = 65536`，`maxValueBytes = 4194304`。校验 AST 深度与节点数，逐条核对输出深度、节点数和字节数，并限制最终 JSON 字节数。单值规则固定在引擎中。迁移配置时删除旧的 `maxWorkUnits`，不要添加 `maxOutputItems`。
+- **协作式超时。** [MappingControl](../../../ng-gateway-northward-codec/src/mapping/control.rs) 保留原始取消信号。`evalTimeoutMs` 默认 50 ms，整次事件共用一个起点，实际截止时间取本地预算和原有绝对截止时间中的较早者。构造输入前、每条规则前后、输出校验前与写入时检查。超时返回 `DeadlineElapsed`，取消返回 `Cancelled`，分配拒绝返回 `Allocation`，`apply_lossy` 也须传播。同步 `run()` 与一次 `next()` 内部的计算无法抢占，50 ms 是软预算。`[...]` 可能在返回首值前就收集完元素，单值检查不能代替前两道防线。
+
+##### JMESPath 到 jq 的迁移速查
+
+| 映射意图 | 旧 JMESPath 语法（仅供迁移） | `jq_v1` 语法 | `DirectPath` |
 | :--- | :--- | :--- | :---: |
-| 提取顶层/嵌套字段 | `device_name` / `values.temp.value` | `.device_name` / `.values.temp.value` | **是（0 VM 开销）** |
-| 字段空值回退 | `values.temp.value \|\| \`0\`` | `.values.temp.value // 0` | 否（jq 编译字节码） |
-| 条件分支重映射 | `values.status.value == \`1\` && 'ON' \|\| 'OFF'` | `if .values.status.value == 1 then "ON" else "OFF" end` | 否 |
-| 过滤优质点位数组 | `rows[?quality == 'Good'].{k: key, v: value}` | `[.rows[] \| select(.quality == "Good") \| {k: .key, v: .value}]` | 否 |
-| 单位缩放与四舍五入 | *(JMESPath 原生不支持四则运算！)* | `(.values.voltage.value * 0.1 \| round)` | 否（jq 显著增强） |
-| 拼接动态字符串 | `join('-', [channel_name, device_name])` | `"\(.channel_name)-\(.device_name)"` | 否 |
+| 提取嵌套字段 | `device.name` | `.device.name` | 是 |
+| 空值回退 | ``not_null(values.temp, `0`)`` | `.values.temp // 0`（也对 `false` 回退） | 否 |
+| 条件分支 | ``values.status == `1` && 'ON' \|\| 'OFF'`` | `if .values.status == 1 then "ON" else "OFF" end` | 否 |
+| 过滤并投影 | `points[?quality == 'Good'].{k: key, v: value}` | `[.points[] \| select(.quality == "Good") \| {k: .key, v: .value}]` | 否 |
+| 单位换算 | 无等价算术语法 | `.values.voltage.value * 0.1 \| round` | 否 |
+| 字符串插值 | `join('-', [a, b])` | `"\(.a)-\(.b)"` | 否 |
 
-3. **Kafka / Pulsar 公共 UI Schema 收敛与扩展点**：
-   - 将 Kafka（1,393 LOC）与 Pulsar（1,516 LOC）中完全重复的路由/事件映射表单提取为 `ng-gateway-spi::northward_codec::EventRoutingConfig`（挂载 `#[derive(DriverMetadata)]`），单源复用直接削减 **~2,200 LOC** 重复代码；
-   - Kafka 保留 `rdkafka` 作为默认 `backend-rdkafka`（支持 SASL/Kerberos/EOS），在同 Crate 内通过统一抽象 **`trait KafkaTransportBackend`**（配合 `config.rs` 零引用 `rdkafka::*`）预留 P2 纯 Rust `rskafka 0.6.0` 轻量后端接口（`backend-pure-rust`，详设见[文档 13](13-roadmap-mqtt5-sparkplug-and-store-forward.md)）。
+##### 后续 Kafka 与 Pulsar 的公共 UI Schema 和扩展点
+
+- 将 Kafka（1,393 LOC）与 Pulsar（1,516 LOC）中完全重复的路由/事件映射表单提取为 `ng-gateway-spi::northward_codec::EventRoutingConfig`（挂载 `#[derive(DriverMetadata)]`），单源复用直接削减 **~2,200 LOC** 重复代码；
+- Kafka 保留 `rdkafka` 作为默认 `backend-rdkafka`（支持 SASL/Kerberos/EOS），在同 Crate 内通过统一抽象 **`trait KafkaTransportBackend`**（配合 `config.rs` 零引用 `rdkafka::*`）预留 P2 纯 Rust `rskafka 0.6.0` 轻量后端接口（`backend-pure-rust`，详设见[文档 13](13-roadmap-mqtt5-sparkplug-and-store-forward.md)）。
 
 
 ---
@@ -5095,7 +4742,7 @@ sequenceDiagram
 | 阶段 / 会话 | 并行轨道与阶段目标 | 核心施工任务与精确 Crate 清单 | 退出门禁（独立验收硬门槛） |
 | :---: | :--- | :--- | :--- |
 | **`Stage 1`**<br/>*(`S1.3`)* | **Track B · 密码学 Fork 清退与弱加密淘汰**<br/>消除历史密码学债并解锁下游 OPC UA/DNP3 升级 | 1. 物理删除 `third-party/{aws-lc-rs,pkcs5,scrypt}` 3 个密码学本地 Fork，升级上游 `aws-lc-rs >= 1.20.0`；<br>2. 同步改造 `async-opcua-crypto/src/rsa_key.rs:304` + `tests/authentication.rs` + `opcua/trust.rs`（保留 `SecurityPolicy` 枚举变体用于配置反序列化兼容，但**运行期一律显式拒绝 `Basic128Rsa15`**）；<br>3. 同步清理 `sfio-rustls-config/Cargo.toml` 双硬路径与 `dnp3/Cargo.toml:141` *(前序 `S1.1` 已先将 7 大协议对端提取至 `tools/test-peers/`)* | • `aws-lc-rs >= 1.20.0` 下全工作区 `cargo check --all-targets -j 2` 通过；<br>• 单元测试断言连接或协商 `Basic128Rsa15` 端点 100% 明确拒绝；<br>• 达成 **M1 Gate**（7 对端可独立构建、PR CI ≤ 10m） |
-| **`Stage 2`**<br/>*(`S2.1`, `S2.2–S2.3`, `S2.4`, `S2.6–S2.7`, `S2.9`)* | **双轨并行 · 外围协议 Fork 清退 + 直上 Rust 2024 新 SPI/宏/离线工具地基**<br/>在驱动迁移与存储重写前先定型终态 L0/L1 契约，杜绝返工 | 1. **`S2.1`（Track A）**：撤 `third-party/jmespath`，北向 `mapped_json` 升级至 **`jaq-core 3.1.2 + jaq-std 3.0.4 + jaq-json 2.0.3`**（真实 3.x `JustLut` API + 编译期禁用 `while`/`until`/`repeat`/`recurse`/`def` 杜绝递归 DoS 死循环）；<br>2. **`S2.2–S2.3`（Track A）**：`dnp3` 零破坏切官方 `sfio-rustls-config 0.4.0`；剥离 `third-party/pulsar` 与 `third-party/rust-ethernet-ip` 对 `ByteBudget` 反向依赖并落盘 `third-party/PATCH_MANIFEST.toml`；<br>3. **`S2.4`（Track A）**：OPC UA 回归上游 **`async-opcua 0.20.1`**，一次物理删除 7 个外围 OPC UA Fork，3 核心薄 Fork 剥离 `ByteBudget`；同步落地 **`CreateMonitoredItems` 单坏点局部失败降级** 与 **无安全端点不强制只读**；<br>4. **`S2.6`（Track B1 · Rust 2024）**：新建 `crates/ng-gateway-types`（强类型 ID/逻辑 `Uid`/`Patch<T>`/`DeadbandConfig`/唯一纯串 `EncryptedSecret`）+ 独立第 32 Crate **`crates/ng-gateway-macros`**（`#[derive(DriverMetadata)]` + `#[metadata(secret)]` 编译期 `EncryptedSecret` 断言，支持数组通配指针 `/users/*/password` 与逻辑 `uid` AAD + 位域宏）；<br>5. **`S2.7`（Track B1 · Rust 2024）**：新建 **`crates/ng-gateway-spi`**（RPITIT `+ Send` `SouthwardDriver`/`NorthwardPlugin` 含独占硬件热切换三件套 `resource_exclusivity()`/`suspend_transport()`/`resume_transport()` + `dyn` `ChannelRuntimeHandle`/`NorthwardRuntimeHandle` + **`MonomorphizedDriverRunner<D>`** 保持 `ng-gateway-core` 零驱动依赖 + **P2 全部 7 项挂点** `DeliveryMeta`/`NorthwardSendError::is_retryable()`/`ReplyEnvelope`/`on_topology_birth_death`/`UplinkEncoder`/`#[async_trait] OutboxBuffer`/`DeliveryPolicyMode` + `transport`/`pki`/`northward-codec` 三可选特性含 `TcpTransport`/`GuardedIo<T>`/`HalfDuplexBus<F>`/`PipelinedMux<TxId>`/`TappedStream<T>`(`WireTapSlot`)），彻底剥离 Excel 至 `ng-gateway-web`；<br>6. **`S2.9`（Track B3 · Rust 2024）**：独立新建离线 CLI **`crates/ng-iec61850-lint`**，完整迁入 `ng-gateway-xsd`（764 KiB SCL + 256 KiB NSD XSD）与 **11.5k NSD 编译器** | • `jaq-core 3.1.2` DirectPath、复杂 jq 表达式与恶意死循环反例（`while(true;.)`/`until(false;.)`/`def f: f; f` 编译期拒收）100% 通过，`deny.toml` 禁 `jmespath`；<br>• OPC UA 100 点含 5 个不存在 NodeId 时其余 95 点 100% 稳定订阅且 5 坏点标 `Invalid`，无安全端点可正常读写；7 个外围 OPC UA Fork 物理清零；<br>• `ng-gateway-types`、`ng-gateway-macros`（`trybuild`）、`ng-gateway-spi`（`cargo hack check` 全 feature 组合）零 `unwrap`/`expect` 全绿；<br>• `ng-iec61850-lint` 对真实 `.icd/.scd/.cid` 及标准 IEC NSD 套件产出完整正反例与审厂报告 |
+| **`Stage 2`**<br/>*(`S2.1`, `S2.2–S2.3`, `S2.4`, `S2.6–S2.7`, `S2.9`)* | **双轨并行 · 外围协议 Fork 清退 + 直上 Rust 2024 新 SPI/宏/离线工具地基**<br/>在驱动迁移与存储重写前先定型终态 L0/L1 契约，杜绝返工 | 1. **`S2.1`（Track A）** 已清退旧映射分支，在原 codec 中启用 `jq_v1`、单值契约、用户 AST 校验和事件级协作超时。<br>2. **`S2.2–S2.3`（Track A）**：`dnp3` 零破坏切官方 `sfio-rustls-config 0.4.0`；剥离 `third-party/pulsar` 与 `third-party/rust-ethernet-ip` 对 `ByteBudget` 反向依赖并落盘 `third-party/PATCH_MANIFEST.toml`；<br>3. **`S2.4`（Track A）**：OPC UA 回归上游 **`async-opcua 0.20.1`**，一次物理删除 7 个外围 OPC UA Fork，3 核心薄 Fork 剥离 `ByteBudget`；同步落地 **`CreateMonitoredItems` 单坏点局部失败降级** 与 **无安全端点不强制只读**；<br>4. **`S2.6`（Track B1 · Rust 2024）**：新建 `crates/ng-gateway-types`（强类型 ID/逻辑 `Uid`/`Patch<T>`/`DeadbandConfig`/唯一纯串 `EncryptedSecret`）+ 独立第 32 Crate **`crates/ng-gateway-macros`**（`#[derive(DriverMetadata)]` + `#[metadata(secret)]` 编译期 `EncryptedSecret` 断言，支持数组通配指针 `/users/*/password` 与逻辑 `uid` AAD + 位域宏）；<br>5. **`S2.7`（Track B1 · Rust 2024）**：新建 **`crates/ng-gateway-spi`**（RPITIT `+ Send` `SouthwardDriver`/`NorthwardPlugin` 含独占硬件热切换三件套 `resource_exclusivity()`/`suspend_transport()`/`resume_transport()` + `dyn` `ChannelRuntimeHandle`/`NorthwardRuntimeHandle` + **`MonomorphizedDriverRunner<D>`** 保持 `ng-gateway-core` 零驱动依赖 + **P2 全部 7 项挂点** `DeliveryMeta`/`NorthwardSendError::is_retryable()`/`ReplyEnvelope`/`on_topology_birth_death`/`UplinkEncoder`/`#[async_trait] OutboxBuffer`/`DeliveryPolicyMode` + `transport`/`pki`/`northward-codec` 三可选特性含 `TcpTransport`/`GuardedIo<T>`/`HalfDuplexBus<F>`/`PipelinedMux<TxId>`/`TappedStream<T>`(`WireTapSlot`)），彻底剥离 Excel 至 `ng-gateway-web`；<br>6. **`S2.9`（Track B3 · Rust 2024）**：独立新建离线 CLI **`crates/ng-iec61850-lint`**，完整迁入 `ng-gateway-xsd`（764 KiB SCL + 256 KiB NSD XSD）与 **11.5k NSD 编译器** | • S2.1 须验证纯路径、复杂表达式、插值内的禁用节点、单值输出及取消与超时传播。<br>• OPC UA 100 点含 5 个不存在 NodeId 时其余 95 点 100% 稳定订阅且 5 坏点标 `Invalid`，无安全端点可正常读写；7 个外围 OPC UA Fork 物理清零；<br>• `ng-gateway-types`、`ng-gateway-macros`（`trybuild`）、`ng-gateway-spi`（`cargo hack check` 全 feature 组合）零 `unwrap`/`expect` 全绿；<br>• `ng-iec61850-lint` 对真实 `.icd/.scd/.cid` 及标准 IEC NSD 套件产出完整正反例与审厂报告 |
 | **`Stage 3`**<br/>*(`S3.3–S3.5`)* | **三路并行 · 14 内置驱动/插件全面静态化、协议深度修复与 IEC 61850 去 XSD/`libpcap`**<br/>全部切换纯 `rlib`、`#[derive(DriverMetadata)]` 与死区/心跳，完成协议级 P0/P1 根治 | 1. **`S3.3`（Track C · 南向驱动组 1：Modbus / S7 / MC / EtherNet/IP / DNP3）**：5 驱动全部静态化至 `ng-gateway-spi` + `#[derive(DriverMetadata)]`（删手写 `metadata.rs`）+ 独占硬件热切换三件套 + 死区/心跳；**Modbus** 放开 RTU `8N1` 与准确 T3.5、剥离 `String`/`Binary` 与 `word_order`（修 `CDAB`）、补 `TCP_NODELAY`、清理 Coils 过严填充检查、RS-485 共享总线隔离、`PipelinedMux` 真并发、`RTU-over-TCP`、`0x02` 二分降级、0 堆分配 `execute_group`；**MC** 4E 切 `PipelinedMux` 真并发；**S7** 推广 `num_enum` 消灭 51 处裸 hex；**EtherNet/IP** 开启 `continue_on_error: true` 禁单 Tag 拆池 + 4002B Large Forward Open 自适应降级；**DNP3** 修复 TCP 漏传 `connect_timeout_ms` + RS-485 多从站 + 真实 `StateListener`；<br>2. **`S3.4`（Track D · 南向驱动组 2：IEC 61850 / IEC 104 / OPC UA / DL/T 645 / CJ/T 188）**：5 驱动全部静态化 + `#[derive(DriverMetadata)]`；**IEC 61850** 彻底删除主网关运行时 XSD/NSD 依赖与启动 18 次自 fork 探针，`ng-proto-iec61850` 实现 `Shape::from_declared()`（IEC 8-1 表 12/15）与**纯 SCL GOOSE**（`publisher_mac` 可选、MMS 校准可选），对接 `S3.1` 独立 SQLite 表 `iec61850_channel_binding`（`report_source`/`goose_source`），Linux GOOSE 切换**纯 Rust `AF_PACKET`**（`protocol=0` 先装含 `SKF_AD_PKTTYPE`/`SKF_AD_VLAN_TAG_PRESENT`/`0x8100`/`0x88A8` 的 BPF 再 `bind` + `PACKET_AUXDATA` `tp_vlan_tpid` 校验 + Wire Tap 重插 4B VLAN 头 + `AlignedCmsgBuf` + `AsyncFd`），彻底移除 `libpcap0.8-dev`，拆分 2,996 LOC `session/mod.rs`；**OPC UA** 接入 `0.20.1` + 非标量支持；**DL/T 645 & CJ/T 188** 实现单表超时/尾噪不毁串口句柄（RS-485 共享总线隔离）并补齐 CJ/T 188 `0x04/0xA017` 阀门控制与校时；<br>3. **`S3.5`（Track B 接 `S3.2` · 4 内置北向插件）**：4 插件全部静态化 + `#[derive(DriverMetadata)]` + 保留完整 15 字段语义载荷；**ThingsBoard** Checkpoint 剥离主库至 `S3.2` 落地的 `mqtt_checkpoint.bin`（`AutoResetCleanSession` 自愈）+ 零拷贝 `TelemetryChunker` + 静态 Topic + 拆 `session/mod.rs` + 删虚假 `protobuf` 选项；**Kafka** 统一 `trait KafkaTransportBackend` 解耦 `config.rs`；**Pulsar** 静态化接入；**OPC UA Server** 补齐 Username/Password（`/users/*/password` 密文）& X.509 认证（保留无安全端点可读写配置） | • **M2 Gate**：14 内置驱动/插件 100% 纯 `rlib` 静态编译通过，手写 `metadata.rs`（9,873 LOC）与驱动内重复 `write_guard.rs` 归零；<br>• 模拟器实测 Modbus `9600-8N1` 与 `CDAB` 字符串 `"ABCD1234"` 100% 读写准确，Modbus TCP 并发吞吐提升 `>= 4×`，EtherNet/IP 4002B 单包 Tag 数提升 `>= 6×`；<br>• RS-485 仿真 16 块电表拔掉 2 块，其余 14 块连续 30 分钟 0 断连；<br>• 零 `.nsd` 仅导入 `.cid/.scd` 30 秒完成纯 SCL GOOSE 建点与 4 种 VLAN/硬件剥离帧收包（`PACKET_OUTGOING` 0 回环、Wire Tap 完整保留 `VID`/`PCP`），`ldd` 验证 **0 `libpcap`**、启动 `strace -f` 验证子进程 fork = **0**；<br>• ThingsBoard 50 msg/s 下主库 `SqliteWriter` 写入 = **0**，人为截断 `mqtt_checkpoint.bin` 自动隔离自愈 |
 | **`Stage 4`**<br/>*(`S4.4`，衔接 `S4.1–S4.2` & `S4.5`)* | **组合根静态装配与彻底清零 35k FFI**<br/>锁死 `ng-gateway-core` 零具体驱动依赖并物理铲除 C ABI v5 动态库胶水 | 1. **`S4.4`（Track B）**：建成最终组合根 **`crates/ng-gateway-bin`**（合并 `app`+`bin`），按 **4 档 Cargo Feature 裁剪矩阵（`full`/`factory`/`power`/`metering-lite`）**静态装配全部 14 内置驱动/插件，共享单一多线程 Tokio Runtime；**物理删除** 35k `native` C ABI v5 FFI（`ng-gateway-sdk/src/ffi/` 19.2k、`ng-gateway-native/` 10.7k、`docs/architecture/native-abi.md`）；<br>2. *(并行衔接 `S4.1–S4.2`)*：在 `SoA + Seqlock` 写路径集成 `DeadbandConfig` + `ReportIntervalConfig` + `DeferredDirtyWheel`，落位 P2 `OutboxBuffer`/`is_replay` 挂点；`S4.3` 同步废除 `retained_driver_fields`，`S4.5` 同步收紧 `/api/v1/{drivers,plugins}/{probe,install}` 权限至严格仅 `SYSTEM_ADMIN` | • `cargo tree -p ng-gateway-core` 断言 **0 个具体驱动/插件依赖**；<br>• 全仓搜索 `libloading` / `retained_driver_fields` 命中数 = **0**（`S4.7` 达成 **M3 Gate** 后 `ByteBudget` 亦全仓归零）；<br>• 4 个裁剪 Profile（`full`/`factory`/`power`/`metering-lite`）均可独立编译，RSS 实降 `>= 40%`；<br>• `cargo +nightly miri test` 通过 `SoA + Seqlock` 与死区全边界测试（含 `NaN`/`±Inf`/零跨度/质量跳变穿透） |
 | **`Stage 5`**<br/>*(`S5.1–S5.2`)* | **Track A · 唯一公开 SDK + `ExternalGrpcHost` Phase 1 双轨外部插件全套落地**<br/>发布 `.proto` 与 `ng-gateway-plugin-sdk`，完成双轨高速数据面、Landlock/cgroup v2 与热升级生产验收 | 1. **`S5.1`**：冻结并发布 `proto/ng/gateway/plugin/v1/*.proto`（含 Wire Tap `PluginControl` 统一 `.proto`，BSR + GitHub Release）与唯一公开 Crate **`crates/ng-gateway-plugin-sdk`**（`publish = true`, `version = "0.1.0"`, `tonic 0.14.11`+`tonic-prost`, `0` 私有依赖、`0` 个 `=` 锁死），落盘 `crates/ng-gateway-plugin-sdk/AGENTS.md` + `release-sdk.yml` + `buf breaking` + `cargo-semver-checks`；<br>2. **`S5.2`**：宿主 `ng-gateway-core::external` 完整实现 **`ExternalGrpcHost` Phase 1 双轨数据面** —— 轨道 1 微批双向流（`point_slot: u32` + `BatchCredit`）+ 轨道 2 Linux 匿名 `socketpair` FD 4 移交 `memfd_create` + `F_SEAL_*` + `fstat` 核验 + `SCM_RIGHTS(MSG_CMSG_CLOEXEC)` + 宿主私有 `local_tail` & `[AtomicU64; 8]` 原子读槽 + 双侧对称 `fence(SeqCst)` `eventfd`（非 Linux 自动降级至轨道 1）；<br>3. 实现 `.ngpkg`（`tar.zst` + Ed25519 `strict`/`allow_unsigned` 验签）零执行 `/probe` + `pre_exec` **Landlock LSM + `close_range`** + cgroup v2 `<svc_cg>/host/` 叶节点自迁移（`Delegate=memory cpu pids`）+ `SharedByType`/`DedicatedChannel` + `Make-Before-Break`/`Break-Before-Make` 双策略热升级、真热卸载、看门狗自愈与 `SetWireTap`/`StreamTapFrames` 抓包透传；<br>4. 提供 2 个官方参考外部插件（Rust 南向高频 `shm_spsc_v1` + Go 跨语言 `grpc_stream_v1`） | • `cargo package --list` 洁净，`buf breaking` & `cargo-semver-checks` 通过；<br>• **安全反例验收**：篡改 `.ngpkg` 或未签名包在 `strict` 模式下 100% 拒收；恶意插件尝试 `open("/var/lib/ng-gateway/secrets/master.key")` 或 `connect("/run/ng-netd/api.sock")` 均遭 Landlock 返 `EACCES`；`ftruncate(memfd, 0)` 返 `EPERM`、篡改 `write_head` 越界被 `pending <= local_capacity` 立即熔断踢出（0 `SIGBUS`/0 UB）；`RawRingRegion` 通过 `miri` + `loom`；Debian 12 systemd 252 下验证 cgroup v2 子目录零 `EBUSY`/`ENOENT`/`EROFS`；<br>• **性能与混沌验收**：轨道 1 `>= 250k pts/s`（p99 `< 200 µs`），Linux 轨道 2 `memfd` SPSC `>= 5M msg/s`（p99 `< 1 µs`），macOS 自动降级零报错；TCP 蓝绿升级 0 丢点，`socat` 独占串口升级中断 `< 150 ms` 且注入 v2 崩溃 `< 100 ms` 回切 v1；插件 OOM 零波及宿主；卸载后进程/FD/`memfd` 100% 归零；`SetWireTap` PcapNG 在 Wireshark 零畸形包 |

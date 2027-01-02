@@ -18,7 +18,7 @@
 | **OPC UA `Basic128Rsa15` 和 `Basic256`** | 保留名称和 URI 解析，在通道、令牌与签名入口拒用。`None` 端点沿用原有读写授权。 | S1.3 清退三个密码学 Fork，现代安全策略继续使用上游实现。 |
 | **基础设施 & 纯污染 Fork** | 随跨阶段 Leaf-First 破环序列依次退场：**`Stage 2` Track A（`S2.1`–`S2.5`）**与 Track B（`types`/`macros`/`spi`/`ng-netd`/`ng-iec61850-lint`）并行删 10 个外围 Fork（`jmespath`/`sfio-rustls-config`/7 个 `async-opcua-*`/`tokio`）；**`Stage 3 (S3.1)`** 一次性写对 SeaORM 2.0 删 3 个 DB Fork（`sea-orm`/`sqlx-sqlite`/`futures-intrusive`）；**`Stage 4 (S4.5)`** 一次性写对 Axum 0.8 删 5 个 Web 栈 Fork（`actix-http`/`actix-server`/`h2`/`http_02`/`flate2`），并于 **`Stage 4 (S4.7)`** 串行收口解散 `ng-gateway-runtime`、`ng-gateway-plugin-runtime`、`third-party/triomphe` 与 `maitake_sync::Spinlock`，**Stage 2–4 完整撤除 19 个 Fork** | 累计清除 **1,218,834 行**体外代码、终结 `http 0.2`/`h2 0.3` 锁文件分裂、解除全部 11 个直接 + 1 个间接反向依赖 |
 | **6 个有真实协议补丁的 Fork** | `async-opcua-{core,client,server}`、`pulsar`、`rust-ethernet-ip`、`rust-ethernet-ip-protocol`：**`Stage 2 (S2.3–S2.4)`** 剥离 `ByteBudget` 升至最新上游、落盘 `third-party/PATCH_MANIFEST.toml` 并向社区提精简 PR，设 **6 个月退场期限（`Stage 6 / S6.1`）**；若 EtherNet/IP 到期未合入则收编为薄协议库 `ng-gateway-protocols/cip` | 体外维护面从 29 个 142.9 万行压缩至 `Stage 4 (S4.7)` 末的 **7** 个（6 个极薄协议补丁总 diff < 750 行 + 1 个豁免 `dnp3`），`Stage 6 (S6.1)` 收敛至 0 外部 Fork（仅留豁免 `dnp3`） |
-| **锁定的 2026 权威替换栈** | `axum 0.8.9` + `axum-extra 0.12.7` + `hyper 1.13` + `tower-http 0.7.1`（`S4.5`）、`tonic 0.14.11` + `tonic-prost 0.14`（`S5.1`–`S5.2`）、`garde 0.23.0`、`utoipa 6.0.0` + `utoipa-axum 0.3.0` + `utoipa-scalar 0.4.0`、`governor 0.10.4` + `tower_governor 0.8.0`（`S4.5`）、`prometheus-client 0.26.0`（`S3.2`）、`jaq-core 3.1.2` + `jaq-std 3.0.4` + `jaq-json 2.0.3`（`S2.1`）、`argon2 0.6.0`（`S3.1`）、`rust-embed 8.13.0`（`S4.5`）、`async_zip 0.0.19` + `pcap-file 3.0.0`（`S5.3`）、`gungraun 0.20.2` + `criterion 0.8.2` + `dhat 0.3.3`（`S5.5`）、`tokio-util`（`S4.7`）、`zbus 6.0 #[proxy]`（`S2.8`）、`sea-orm-migration 2.0`（`S3.1`）、`cargo-deny`/`cargo-nextest`/`cargo-machete`/`cargo-semver-checks`/`sccache`（`S0.1`/`S1.1`/`S5.1`） | 削减首方基础设施轮子 **~32,000+ LOC** 与 `ng-gateway-xtask` **~148,000 LOC**，合全仓总减负 **~154 万行（-93.5%）** |
+| **锁定的 2026 权威替换栈** | `axum 0.8.9` + `axum-extra 0.12.7` + `hyper 1.13` + `tower-http 0.7.1`（`S4.5`）、`tonic 0.14.11` + `tonic-prost 0.14`（`S5.1`–`S5.2`）、`garde 0.23.0`、`utoipa 6.0.0` + `utoipa-axum 0.3.0` + `utoipa-scalar 0.4.0`、`governor 0.10.4` + `tower_governor 0.8.0`（`S4.5`）、`prometheus-client 0.26.0`（`S3.2`）、`jaq-core 3.2.0` + `jaq-std 3.0.5` + `jaq-json 2.0.4`、`serde_json 1.0.158`、`url 2.5.9`（`S2.1`）、`argon2 0.6.0`（`S3.1`）、`rust-embed 8.13.0`（`S4.5`）、`async_zip 0.0.19` + `pcap-file 3.0.0`（`S5.3`）、`gungraun 0.20.2` + `criterion 0.8.2` + `dhat 0.3.3`（`S5.5`）、`tokio-util`（`S4.7`）、`zbus 6.0 #[proxy]`（`S2.8`）、`sea-orm-migration 2.0`（`S3.1`）、`cargo-deny`/`cargo-nextest`/`cargo-machete`/`cargo-semver-checks`/`sccache`（`S0.1`/`S1.1`/`S5.1`） | 削减首方基础设施轮子 **~32,000+ LOC** 与 `ng-gateway-xtask` **~148,000 LOC**，合全仓总减负 **~154 万行（-93.5%）** |
 | **明确不引入的库** | **不引入 `redb` / `fjall`**（ThingsBoard Checkpoint 用极简二进制原子快照，未来 P2 Store-and-Forward 用分段 WAL 环形文件或独立 SQLite WAL）；**不引入 `ts-rs` 作为主线**（统一 `utoipa 6.0 + openapi-typescript` 单一契约主线） | 杜绝额外存储引擎与双套契约工具链膨胀，保持最小依赖攻击面 |
 
 ---
@@ -27,7 +27,7 @@
 
 ### 1.1 依赖解除拓扑顺序与 7 阶段零返工编排图（`Stage 0` → `Stage 6`）
 
-29 个 `third-party/` 目录并非彼此独立，而是通过 `Cargo.toml` 相对路径依赖、`[patch.crates-io]` 全局劫持和 11 个反向首方依赖紧密咬合。**必须严格按 v4.0 7 阶段零返工 Leaf-First 拓扑顺序拆除，避免出现无法编译的中间死锁态**：
+重构基线的 29 个 `third-party/` 目录并非彼此独立，而是通过 `Cargo.toml` 相对路径依赖、`[patch.crates-io]` 全局劫持和 11 个反向首方依赖紧密咬合。**必须严格按 v4.0 7 阶段零返工 Leaf-First 拓扑顺序拆除，避免出现无法编译的中间死锁态**：
 
 ```mermaid
 flowchart TD
@@ -43,7 +43,7 @@ flowchart TD
     end
 
     subgraph S2["Stage 2 Track A (S2.1–S2.5 · 外围 Leaf-First 删 10 Fork，与 Track B types/macros/spi/netd/lint 并行)"]
-        S21["S2.1: jmespath -> jaq-core 3.1.2 + jaq-std 3.0.4 + jaq-json 2.0.3\n删 third-party/jmespath"]
+        S21["S2.1: jmespath -> jaq-core 3.2.0 + jaq-std 3.0.5 + jaq-json 2.0.4\n删 third-party/jmespath"]
         S22["S2.2: dnp3 方案 B 删 authority_pem 切回 crates.io sfio-rustls-config 0.4.0\n删 third-party/sfio-rustls-config"]
         S23["S2.3: pulsar + rust-ethernet-ip* 剥离 ByteBudget\n落盘 third-party/PATCH_MANIFEST.toml"]
         S24["S2.4: OPC UA 全族升 async-opcua 0.20.1\n删 7 个外围 async-opcua-* + 3 核心薄 Fork 剥离 ByteBudget"]
@@ -88,7 +88,7 @@ flowchart TD
 
 ### 1.2 29 个 `third-party/` Fork 全量退场总表（29/29 全覆盖）
 
-> 下表记录重构基线的 29 个目录及当时的改动数量。S1.3 清退前三个目录后剩余 26 个。实际依赖以 [根清单](../../../Cargo.toml)、独立包的 Cargo 配置和锁文件为准。
+> 下表记录重构基线的 29 个目录及当时的改动数量。S1.3 清退前三个目录后剩余 26 个，S2.1 再清退第 15 项后剩余 25 个。实际依赖以 [根清单](../../../Cargo.toml)、独立包的 Cargo 配置和锁文件为准。
 
 | # | `third-party/` 目录 / Crate | 原版本 | 现 Rust LOC | 改动/新增文件 | 反向依赖首方 Crate | 退场阶段 / 会话 | 目标上游版本 / 替代库 | 精确调用方剥离步骤 |
 |---:|---|---:|---:|---:|---|---|---|---|
@@ -106,7 +106,7 @@ flowchart TD
 | 12 | `sqlx-sqlite` | 0.9.0 | 11,810 | 15 / 3 | **`ng-gateway-runtime`** | **Stage 3 (`S3.1`)** | crates.io `sqlx-sqlite >= 0.9.1` | 清理 `ng-gateway-storage/src/sql/sqlite.rs` 中的 `DataLease` / `AdmittedChannel` 与 `NativeJoinScope` 绑定，切标准 WAL 连接池；删 `[patch.crates-io] sqlx-sqlite` |
 | 13 | `futures-intrusive` | 0.5.0 | 13,004 | 20 / 0 | 无 | **Stage 3 (`S3.1`)** *(完全移除至 `S4.7`)* | 移除本地 Fork（`S3.1` 删 Fork，待 `S4.7` 解散 `ng-gateway-utils` 后彻底移除依赖） | 仅被魔改 `sqlx-sqlite` 的 `AdmittedChannel` 与 `ng-gateway-utils/src/zip_stream` 使用；`S3.1` 删 `[patch.crates-io] futures-intrusive` 并删除目录，`S4.7` 随 `ng-gateway-utils` 解散彻底清出 `Cargo.lock` |
 | 14 | `sfio-rustls-config` | 0.4.0 | 1,442 | 5 / 2 | **`ng-gateway-pki`** | **Stage 2 (`S2.2`)** | **方案 B：切回 crates.io 官方上游 `sfio-rustls-config = "0.4.0"`**（`MIT OR Apache-2.0`，零首方依赖） | 在 [third-party/dnp3/Cargo.toml#L75-L78](../../../third-party/dnp3/Cargo.toml#L75-L78) 删除 `path = "../sfio-rustls-config"` 切回官方 `0.4.0`；仅在 [master.rs](../../../third-party/dnp3/src/tcp/tls/master.rs#L144-L175) 删私有 `authority_pem()` & `retain_material()` 并新增 `from_rustls_config(...)` 供 `ng-driver-dnp3` 调用，**零破坏保留 `outstation.rs`/`tls/mod.rs` 及全部现有 TLS 测试**；删 `third-party/sfio-rustls-config` |
-| 15 | `jmespath` | 0.5.0 | 6,525 | 8 / 2 | 无 | **Stage 2 (`S2.1`)** | 替换：**`jaq-core 3.1.2` + `jaq-std 3.0.4` + `jaq-json 2.0.3`** | 重写 [ng-gateway-northward-codec/src/mapping/mod.rs](../../../ng-gateway-northward-codec/src/mapping/mod.rs#L1-L160) 为 `jaq-core 3.x` 引擎（含禁用递归死循环白名单）；移除 `jmespath` 依赖与 `[patch.crates-io] jmespath` |
+| 15 | `jmespath` | 0.5.0 | 6,525 | 8 / 2 | 无 | **S2.1 已清退** | `jaq-core 3.2.0` + `jaq-std 3.0.5` + `jaq-json 2.0.4` | [北向 codec](../../../ng-gateway-northward-codec/src/mapping/mod.rs) 原位切换至 `jq_v1`，删除根补丁并启用禁令。 |
 | 16 | `async-opcua-codegen` | 0.19.0 | 10,282 | 27 / 12 | **`ng-gateway-runtime`** | **Stage 2 (`S2.4`)** | crates.io `async-opcua-codegen 0.20.1`（或移除离线生成工具依赖） | 清理 `ng-gateway-engineering/opcua-codegen` 中的 `ByteBudget` 传参；从根 `workspace.members` 删除 `third-party/async-opcua-codegen` |
 | 17 | `async-opcua-xml` | 0.19.0 | 4,417 | 8 / 6 | 无 | **Stage 2 (`S2.4`)** | crates.io `async-opcua-xml 0.20.1` | 清理 `ng-gateway-engineering/opcua-codegen` 自定义 DOM 调用；从 `workspace.members` 与 `[patch.crates-io]` 删除 |
 | 18 | `async-opcua-types` | 0.19.0 | 123,576 | 367 / 40 | **`ng-gateway-runtime`** | **Stage 2 (`S2.4`)** | crates.io `async-opcua-types 0.20.1` | 在 `ng-gateway-southward/opcua` 与 `ng-gateway-northward/opcua-server` 移除所有 `DecodeScope`、`Decoded`、`SharedDecoded`、`AdmittedClone`；从 `members` 与 `[patch.crates-io]` 删除 |
@@ -140,7 +140,7 @@ flowchart TD
    - `Pkcs1Sha1` 签名返回 `BadSecurityPolicyRejected`，验签返回 `false`。`Basic128Rsa15` 和 `Basic256` 仍可解析，通道、证书、端点和身份令牌在使用前拒绝它们。既有现代策略使用的 RSA-OAEP 加密保持可用。验证 `Basic256Sha256`、`Aes128Sha256RsaOaep`、`Aes256Sha256RsaPss` 和显式启用的 `None` 端点，保留既有写入授权。
    - [服务端配置](../../../third-party/async-opcua-server/src/config/endpoint.rs)移除两种旧策略的四个专用构造函数。原调用方按所需签名、加密模式使用现代策略构造函数。`user_pass_security_policy_id` 与 `issued_token_security_policy` 的调用方须处理 `Result`。客户端要求安全连接时，若只有旧策略和 `None`，应返回错误。只有显式选择无安全端点时才使用 `None`。
    - 客户端选择会话端点时核对其宣告的令牌类型。签名算法 URI 必须匹配实际签名策略。根据 [OPC UA Part 4 §7.40](https://reference.opcfoundation.org/specs/OPC-10000-4/7) 解析令牌策略，空 URI 继承通道策略。仅签名的通道禁止显式使用 `None` 发送密码或签发令牌。证书令牌需要有效签名策略。无安全端点宣告受保护的令牌时，服务端也需要匹配的应用证书与私钥。匿名 `None` 仍可单独启用。自动注册发现服务时仅选择安全通道。
-2. **清单和锁文件**。删除表中前三个目录和根 `exclude` 条目。清除 `aws-lc-rs` 和 `pkcs5` 补丁及 sfio 的本地 `pkcs5` 路径。保留 `dnp3 = "=1.7.0"` 和 sfio 对 `ng-gateway-pki` 的依赖。根、DNP3、sfio 三份锁均须包含官方源与校验和。独立构建 Actix HTTP 时还会读取 [子目录配置](../../../third-party/actix-http/.cargo/config.toml)，删除其中的 AWS-LC 补丁并同步 [独立锁](../../../third-party/actix-http/Cargo.lock)。该锁中的本地依赖已要求 `serde_json 1.0.154`，按根工作区版本解析，不提前引入后续阶段的升级。
+2. **清单和锁文件**。删除表中前三个目录和根 `exclude` 条目。清除 `aws-lc-rs` 和 `pkcs5` 补丁及 sfio 的本地 `pkcs5` 路径。保留 `dnp3 = "=1.7.0"` 和 sfio 对 `ng-gateway-pki` 的依赖。根、DNP3、sfio 三份锁均须包含官方源与校验和。独立构建 Actix HTTP 时还会读取 [子目录配置](../../../third-party/actix-http/.cargo/config.toml)，删除其中的 AWS-LC 补丁并同步 [独立锁](../../../third-party/actix-http/Cargo.lock)。S1.3 时该独立锁按当时的工作区版本解析 `serde_json`。S2.1 的版本以根锁文件为准。
    - **内存清零边界**。OPC UA 与 sfio 独立启用 `aes` 和 `cbc` 的 `zeroize` 特性，编译时检查具体加解密类型实现 `ZeroizeOnDrop`。上游 `pkcs5 0.7.1` 和 `scrypt 0.11.0` 未保留原 Fork 对派生密钥及 scrypt 内部工作区的 `Zeroizing` 包装。[sfio 的 PEM 导入](../../../third-party/sfio-rustls-config/src/pem.rs)仍对自有临时缓冲区清零，并在执行 KDF 前检查资源上限。导入互操作测试只验证功能。
 3. **依赖和导入导出**。按 [rand 公告](https://rustsec.org/advisories/RUSTSEC-2026-0097.html) 同步修复 0.8 和 0.9 线，检查包括 `quinn-proto` 和 `tungstenite` 在内的锁文件依赖。SDK 生产和 Web 开发依赖均从工作区继承 `calamine 0.41.0`，修复 [calamine 公告](https://rustsec.org/advisories/RUSTSEC-2026-0628.html)。`Range::from_sparse` 的 `CellLimitExceeded` 归入原有 `workbook dense cells` 资源错误。仅删除这两条豁免，保留其余十条。
 
@@ -172,7 +172,7 @@ cargo nextest run --locked --profile ci-pr --build-jobs 2 -j 2 \
 
 | 顺序 | 所属阶段 / 会话 | 精准改动范围与调用方清理 | 本会话物理退场的 Fork / Crate | 独立可编译保证 |
 |---:|---|---|---|---|
-| **1** | **Stage 2 Track A · `S2.1`** | `ng-gateway-northward-codec`：`jmespath` → `jaq-core 3.1.2` + `jaq-std 3.0.4` + `jaq-json 2.0.3`（3.x `JustLut` API + 编译期禁用递归死循环白名单） | 删 **`third-party/jmespath`** | 纯叶子 crate，零跨层依赖 |
+| **1** | **Stage 2 Track A · `S2.1`** | 已原位迁移 `ng-gateway-northward-codec`，同步 Kafka、Pulsar、基准与测试配置，详见 §3.2.7。 | 已删 `third-party/jmespath` | 保留现有编译入口，S2.7 再建 SPI。 |
 | **2** | **Stage 2 Track A · `S2.2`** | `third-party/dnp3` + `ng-driver-dnp3` 按 **§1.4 方案 B**：删私有 `authority_pem()` / `retain_material()`，新增 `from_rustls_config(...)`，`dnp3/Cargo.toml` 切回 crates.io 官方 `sfio-rustls-config = "0.4.0"` | 删 **`third-party/sfio-rustls-config`** | 零反向依赖且零破坏 `outstation.rs`/`tls/mod.rs` 及测试 |
 | **3** | **Stage 2 Track A · `S2.3`** | `third-party/{pulsar,rust-ethernet-ip,rust-ethernet-ip-protocol}` 剥离 `ByteBudget` 与内存估算字段瘦身，落盘 **`third-party/PATCH_MANIFEST.toml`** 并同步适配南北向驱动调用方 | 0 删（3 个协议薄 Fork 瘦身） | 独立连接器，零反向依赖 |
 | **4** | **Stage 2 Track A · `S2.4`** | OPC UA 全族升 `async-opcua 0.20.1`：清 `opcua`/`opcua-server`/`opcua-codegen` 的 `DecodeScope`/`ByteBudget`/`AdmittedClone`，3 核心薄 Fork（`core`/`client`/`server`）剥离 `ByteBudget` | **删 7 个外围 `async-opcua-*`**（`codegen/xml/types/macros/core-namespace/nodes/crypto`） | 一次消除 7/10 `runtime` 反向依赖，自成闭合子图 |
@@ -393,7 +393,7 @@ ng-gateway-protocols/cip/          (~2,800 - 3,200 LOC, 零 FFI 壳, 零外部 F
 | 4 | [ng-gateway-runtime](../../../ng-gateway-runtime/src/cancellation.rs#L1-L180)（24 文件） | 7,505 | `tokio-util 0.7.20` (`CancellationToken`, `TaskTracker`) + `std::sync::Arc` | `MIT` | **-98%** (<150 行薄封装) | **Stage 4 (`S4.7`)** |
 | 5 | [ng-gateway-core/src/auth/rate.rs](../../../ng-gateway-core/src/auth/rate.rs#L1-L179)（HIGH-06 漏洞） | 179 | **`governor 0.10.4`** + **`tower_governor 0.8.0`** | `MIT` / `MIT OR Apache-2.0` | 替换升级 | **Stage 4 (`S4.5`)** |
 | 6 | [ng-gateway-common/src/metrics/](../../../ng-gateway-common/src/metrics/mod.rs#L1-L180)（`prometheus 0.14` + `resource_quotas.rs`） | ~3,500 | **`prometheus-client 0.26.0`** + `AtomicI64` | `Apache-2.0 OR MIT` | **-56%** | **Stage 3 (`S3.2`)** |
-| 7 | `third-party/jmespath` + [mapping/mod.rs](../../../ng-gateway-northward-codec/src/mapping/mod.rs#L1-L160) 冗余树拼接 | 6,525 Fork *(+~1,500 首方)* | **`jaq-core 3.1.2` + `jaq-std 3.0.4` + `jaq-json 2.0.3`** | `MIT` | **-80%+** | **Stage 2 (`S2.1`)** |
+| 7 | 原 `third-party/jmespath` 与 [映射引擎](../../../ng-gateway-northward-codec/src/mapping/mod.rs) | 6,525 Fork | `jaq-core 3.2.0` + `jaq-std 3.0.5` + `jaq-json 2.0.4` | `MIT` | 旧 Fork 已删除 | **S2.1** |
 | 8 | [ng-gateway-core/src/auth/mod.rs](../../../ng-gateway-core/src/auth/mod.rs#L3) (`bcrypt 0.19.3`) | 替换升级 | **`argon2 0.6.0`**（Argon2id，`features = ["password-hash"]`） | `MIT OR Apache-2.0` | 安全代际升级 | **Stage 3 (`S3.1`)** |
 | 9 | [network/platform/bus/*](../../../ng-gateway-core/src/network/platform/bus/frame.rs#L1-L108) + [settings_reply.rs](../../../ng-gateway-core/src/network/platform/settings_reply.rs#L1-L140) | 1,935 *(拆 `ng-netd` 共减 ~16.5k)* | **`zbus 6.0.0`** 原生 `#[proxy]` | `MIT` | **-85%** | **Stage 2 (`S2.8` 新建)** / **Stage 4 (`S4.4` 删旧)** |
 | 10 | [ng-gateway-utils/src/zip_stream](../../../ng-gateway-utils/src/zip_stream/mod.rs#L1-L180) + 整个 `ng-gateway-utils` | 1,100 | **`async_zip 0.0.19`**（供 Support Bundle 流式压缩） | `MIT` | **-90%** (~100 行流式归档) | **Stage 4 (`S4.7` 删旧)** → **Stage 5 (`S5.3` 接入)** |
@@ -967,180 +967,46 @@ ng-gateway-protocols/cip/          (~2,800 - 3,200 LOC, 零 FFI 壳, 零外部 F
 
 ---
 
-#### 3.2.7 `third-party/jmespath` → `jaq-core 3.1.2` + `jaq-std 3.0.4` + `jaq-json 2.0.3`（含 JMESPath 到 jq 迁移语法对照表）
+#### 3.2.7 S2.1 北向 jq 映射与依赖收敛
 
-- **现网清理**：删除 `third-party/jmespath`（6,525 行）及 [ng-gateway-northward-codec/src/mapping/](../../../ng-gateway-northward-codec/src/mapping/mod.rs#L1-L160) 中为 `jmespath::Limits` 与手写 `out_path` 树拼接编写的冗长适配代码，改用实证兼容代际 **`jaq-core 3.1.2` + `jaq-std 3.0.4` + `jaq-json 2.0.3`**（注：旧 `jaq-json 1.1` / `jaq-std 2.1` 属 2.x 代际，与 `jaq-core 3.1.2` 存在 `ValT` 冲突无法编译）。
-- **核心设计优势与递归死循环防线**：
-  - 支持**单表达式完整重塑目标 JSON**（同时兼容分字段 rule 模式），一举补齐工业现场高频刚需的**算术单位换算**、**字符串拼接/模板**、**条件三元分支**与**空值兜底**；
-  - 预编译为不可变字节码 `Filter`，热路径跨线程 `Send + Sync` 共享；
-  - **编译期禁止无限循环/递归白名单策略**：由于 `jaq` 仍无内置步数计费中断器，仅靠输出条目上限 `MAX_OUTPUT_ITEMS` 无法拦截 `while(true; . + 1)` 等永不产出的死循环。因此必须在编译期实施双重硬防线：① **仅白名单加载安全有界标准库定义**，显式剔除 `while`、`until`、`repeat`、`recurse`、`recurse_by` 等无界循环内置定义；② **词法/语法预检显式拒绝**包含 `while`、`until`、`repeat`、`recurse` 或用户自定义递归 `def` 的表达式，从编译期根除 CPU 死循环 DoS！
-- **替代代码骨架（实证 `jaq-core 3.1.2` + `jaq-std 3.0.4` + `jaq-json 2.0.3` 真实 3.x API）**：
-  ```rust
-  use jaq_core::{
-      data,
-      load::{Arena, File, Loader},
-      unwrap_valr, Compiler, Ctx, Filter, Native, Vars,
-  };
-  use jaq_json::Val;
-  use serde_json::Value;
-  use thiserror::Error;
+**S2.1 已清退 `third-party/jmespath`。** [根清单](../../../Cargo.toml) 已删除对应的 `exclude` 和 `[patch.crates-io]`，根 [Cargo.lock](../../../Cargo.lock) 不再解析该包。[deny.toml](../../../deny.toml) 已启用禁令并移除以下四条 RustSec 豁免。`cargo deny --locked check` 通过。其他第三方包的独立锁文件不属于根工作区的解析结果。
 
-  /// Hard upper bounds guarding north-bound jq evaluation against malformed rules.
-  const MAX_EXPR_BYTES: usize = 16 * 1024;
-  const MAX_OUTPUT_ITEMS: usize = 4096;
+| 根锁版本 | 采用方式 | 移除的豁免 |
+| :--- | :--- | :--- |
+| `jaq-core 3.2.0`、`jaq-std 3.0.5`、`jaq-json 2.0.4` | 三个包均来自 crates.io，使用兼容版本要求并关闭默认特性 | 无 |
+| `serde_json 1.0.158` | 14 个子包共 15 处显式声明改为工作区继承，保留局部特性和 SDK 的构建依赖 | `RUSTSEC-2026-0649`、`RUSTSEC-2026-0650`、`RUSTSEC-2026-0659` |
+| `url 2.5.9` | 南向 OPC UA 与北向 OPC UA Server 均继承工作区依赖，保留 `serde` | `RUSTSEC-2026-0592` |
 
-  /// Safe, terminating subset of jq standard library definitions allowed in gateway mappings.
-  /// Unbounded loop / recursion primitives (`while`, `until`, `repeat`, `recurse`, `recurse_by`)
-  /// are intentionally omitted at compile time so non-producing infinite loops cannot compile.
-  const FORBIDDEN_LOOP_BUILTINS: &[&str] = &[
-      "while",
-      "until",
-      "repeat",
-      "recurse",
-      "recurse_by",
-      "recurse_down",
-  ];
+**引擎边界。** [映射计划](../../../ng-gateway-northward-codec/src/mapping/mod.rs) 留在 `ng-gateway-northward-codec`。简单路径走 `DirectPath`。复杂表达式使用 `Filter<data::JustLut<Val>>`、`Ctx`、`Vars::new([])` 和 `unwrap_valr`。两个编译入口保留现有 `&ByteBudget` 签名。S2.7 建立 SPI，插件重构和预算清退分别留给 S3.5 与 S4.7。
 
-  /// Errors raised during jq expression compilation or evaluation.
-  #[derive(Debug, Error)]
-  pub enum MappingEngineError {
-      /// Expression exceeded static length ceiling.
-      #[error("mapping expression exceeds {MAX_EXPR_BYTES} bytes")]
-      ExpressionTooLarge,
-      /// Expression attempted to declare a custom recursive `def` or unbounded loop primitive.
-      #[error("forbidden recursive or unbounded-loop construct `{0}` in mapping expression")]
-      ForbiddenConstruct(&'static str),
-      /// Lexer, parser, or compiler error from `jaq-core 3.x`.
-      #[error("failed to compile jq expression: {0}")]
-      Compile(String),
-      /// Runtime evaluation error or excessive output fan-out.
-      #[error("jq evaluation failed: {0}")]
-      Eval(String),
-  }
+**值转换。** `jaq-json 2.0.4` 没有 `serde_json` 特性。使用[显式双向转换](../../../ng-gateway-northward-codec/src/mapping/value.rs)区分数值、字符串、数组与对象，避免把普通对象的键当成 Serde 内部标记。`arbitrary_precision` 下须分别检查 `i64::MIN`、`i64::MAX`、`u64::MAX`、有限浮点和 `{"$serde_json::private::Number":"ordinary user object"}` 的往返结果。
 
-  /// Pre-compiled north-bound JSON mapping filter powered by `jaq-core 3.1.2`.
-  pub struct CompiledJqMapping {
-      filter: Filter<Native<Val>>,
-  }
+**编译准入。** [用户 AST 校验](../../../ng-gateway-northward-codec/src/mapping/jq.rs)与标准库装载分别执行。旧示例跳过引号内所有文本，会漏掉 `"\(def f: f; f)"` 和 `"\(while(true; .))"`。由 jaq 词法器识别 `#` 注释和插值，对用户表达式的所有子树检查 `def`、`..`、`reduce`、`foreach`、`label` 等禁用节点。合法字符串、注释和白名单函数内部的归约不受此规则误伤。
 
-  impl CompiledJqMapping {
-      /// Compiles a jq expression once at configuration save/reload time using a strict
-      /// non-looping builtin whitelist.
-      pub fn compile(expr: &str) -> Result<Self, MappingEngineError> {
-          if expr.len() > MAX_EXPR_BYTES {
-              return Err(MappingEngineError::ExpressionTooLarge);
-          }
-          reject_unbounded_constructs(expr)?;
+- 按函数名和参数个数筛选三个包的 `defs()`，原生函数取自 `jaq_core::funs()`、`jaq_std::base_funs()` 和 `jaq_json::funs()`。例如 `keys` 需要内部 `sort`，`add` 和 `join` 内部使用 `reduce`。库依赖不自动成为用户可调用项。
+- 禁用全部 `range`，包括 `jaq-core` 的三参数原生实现。排除 `while`、`until`、`repeat`、`recurse`、`walk`、`paths`、`combinations`、`flatten`、`transpose`、`sort_by`、`group_by` 和 `unique_by`。限制嵌套迭代、笛卡尔放大和 AST 规模。每条规则求值后复核输出深度、节点数与字节数。
 
-          // Filter out unbounded looping defs at compile time while preserving safe std/json defs.
-          let defs = jaq_core::defs()
-              .chain(jaq_std::defs())
-              .chain(jaq_json::defs())
-              .filter(|def| !FORBIDDEN_LOOP_BUILTINS.contains(&def.name));
-          let funs = jaq_core::funs()
-              .chain(jaq_std::funs())
-              .chain(jaq_json::funs());
+**执行契约。** `mapped_json` 要求 `config` 同级显式声明 `"exprDialect": "jq_v1"`，历史配置缺少标记或方言未知即拒绝。每个输出路径只接受一个 JSON 值。空流在严格模式报错，宽松模式写 `null`。第二个值触发超限，严格和宽松模式均立即拒绝。数组使用 `[...]` 显式构造。同步求值沿用原始取消信号，整次事件的 `evalTimeoutMs` 默认 50 ms，原始绝对截止时间更早时优先。单次 `run()` 或 `next()` 不能抢占，须同时依靠编译期子集、规模上限和协作检查。`DeadlineElapsed`、`Cancelled` 和 `Allocation` 始终传播。详见[文档 06 的上下行映射契约](06-drivers-protocols-and-grpc-uds-plugin-design.md)。
 
-          let arena = Arena::default();
-          let modules = Loader::new(defs)
-              .load(&arena, File { code: expr, path: () })
-              .map_err(|errs| MappingEngineError::Compile(format!("{errs:?}")))?;
-
-          let filter = Compiler::default()
-              .with_funs(funs)
-              .compile(modules)
-              .map_err(|errs| MappingEngineError::Compile(format!("{errs:?}")))?;
-
-          Ok(Self { filter })
-      }
-
-      /// Evaluates the compiled filter against one delivery payload using `jaq-core 3.x`
-      /// `JustLut` + `Vars` execution context with bounded output fan-out.
-      pub fn apply_single(&self, input: Value) -> Result<Value, MappingEngineError> {
-          let ctx = Ctx::<data::JustLut<Val>>::new(&self.filter.lut, Vars::new([]));
-          let mut outputs = self
-              .filter
-              .id
-              .run((ctx, Val::from(input)))
-              .map(unwrap_valr);
-
-          let first = outputs
-              .next()
-              .ok_or_else(|| MappingEngineError::Eval("expression produced no output".into()))?
-              .map_err(|err| MappingEngineError::Eval(err.to_string()))?;
-
-          // Guard against accidental multi-stream fan-out rules (e.g. `.points[]` without `[...]`).
-          if outputs.take(MAX_OUTPUT_ITEMS).count() >= MAX_OUTPUT_ITEMS {
-              return Err(MappingEngineError::Eval(
-                  "expression output fan-out exceeded limit".into(),
-              ));
-          }
-          Ok(Value::from(first))
-      }
-  }
-
-  /// Static pre-filter rejecting custom `def` declarations (prevents user self-recursion)
-  /// and known unbounded loop keywords before invoking the jaq compiler.
-  fn reject_unbounded_constructs(expr: &str) -> Result<(), MappingEngineError> {
-      // Tokenize outside string literals; reject `def` and forbidden loop identifiers.
-      let mut in_string = false;
-      let mut escaped = false;
-      let mut ident = String::new();
-      for ch in expr.chars() {
-          if in_string {
-              if escaped {
-                  escaped = false;
-              } else if ch == '\\' {
-                  escaped = true;
-              } else if ch == '"' {
-                  in_string = false;
-              }
-              continue;
-          }
-          if ch == '"' {
-              in_string = true;
-              ident.clear();
-              continue;
-          }
-          if ch.is_ascii_alphanumeric() || ch == '_' {
-              ident.push(ch);
-          } else {
-              check_ident(&ident)?;
-              ident.clear();
-          }
-      }
-      check_ident(&ident)
-  }
-
-  fn check_ident(ident: &str) -> Result<(), MappingEngineError> {
-      if ident == "def" {
-          return Err(MappingEngineError::ForbiddenConstruct("def"));
-      }
-      for &kw in FORBIDDEN_LOOP_BUILTINS {
-          if ident == kw {
-              return Err(MappingEngineError::ForbiddenConstruct(kw));
-          }
-      }
-      Ok(())
-  }
-  ```
-- **JMESPath → jq 迁移语法对照表**（供配置迁移文档与前端规则编辑器提示）：
+##### JMESPath 到 jq 的迁移对照表
 
 | 业务场景 | 旧 JMESPath 语法 | 新 `jaq-core` (`jq`) 语法 | 迁移说明与避坑提示 |
 | :--- | :--- | :--- | :--- |
 | 根路径 / 嵌套字段 | `device.name` / `values.temp` | `.device.name` / `.values.temp` | `jq` 所有路径均以 `.` 开头 |
 | 含特殊字符字段名 | `"sensor-1"."a.b"` | `."sensor-1"."a.b"` 或 `.["sensor-1"]["a.b"]` | 工业点名常含 `-`、`/`、`.`，必须加引号 |
 | 数组下标与切片 | `points[0]` / `points[0:5]` | `.points[0]` / `.points[0:5]` | 语法完全一致（加前导 `.`） |
-| 数组映射投影 | `points[*].value` | `[.points[].value]` | `jq` 中 `.points[]` 产生流，必须包 `[...]` 才输出 JSON 数组！ |
+| 数组映射投影 | `points[*].value` | `[.points[].value]` | 缺失字段和显式 `null` 都会保留为数组中的 `null`。需要去空并保留 `false` 时写 `[.points[].value \| select(. != null)]`。 |
 | 条件过滤 | `points[?quality == 'Good'].value` | `[.points[] \| select(.quality == "Good") \| .value]` | `jq` 字符串必须使用双引号 `"`，不支持单引号 |
 | 管道组合 | `points \| [0] \| value` | `.points \| .[0] \| .value` | 管道语义一致 |
-| 空值兜底 / 合并 | `not_null(values.temp, `0`)` | `.values.temp // 0` | `//` 为 jq 原生 null/false 兜底运算符，无需反引号 |
-| JSON 字面量 | `` `100` `` / `` `{"ok": true}` `` | `100` / `{"ok": true}` | **彻底消除 JMESPath 反引号与 `arbitrary_precision` 历史 Bug** |
-| **算术单位换算（新增）** | *(不支持，被迫在驱动层硬编码)* | `(.values.temp * 1.8) + 32` | 完整支持 `+ - * / %` 及 `round`/`floor`/`ceil` |
+| 空值兜底 / 合并 | ``not_null(values.temp, `0`)`` | `.values.temp // 0` | `//` 为 jq 原生 null/false 兜底运算符，无需反引号 |
+| JSON 字面量 | `` `100` `` / `` `{"ok": true}` `` | `100` / `{"ok": true}` | 数值与对象各自保留原始 JSON 类型。 |
+| **算术单位换算（新增）** | *(不支持，被迫在驱动层硬编码)* | `(.values.temp * 1.8) + 32` | 乘法仅接受数值。超过 2⁵³ 的整数应避免与浮点数混合比较。网关实现的 `round`、`floor`、`ceil` 保留整数原值，浮点取整结果达到 2⁶³ 时转为大整数，避免饱和为 `i64::MAX`。 |
 | **条件分支（新增）** | *(不支持)* | `if .values.alarm > 0 then "FAULT" else "OK" end` | 适合北向状态枚举映射 |
-| 字符串拼接/插值 | `join('-', [device.id, point.key])` | `"\(.device.id)-\(.point.key)"` | 原生字符串插值，性能与可读性完胜 |
-| 多字段对象构造 | `{id: device.id, ts: timestamp}` | `{id: .device.id, ts: .timestamp, kw: (.values.w / 1000)}` | 单表达式直出完整目标 JSON，可省去多层 `out_path` 拼接 |
+| 字符串拼接/插值 | `join('-', [device.id, point.key])` | `"\(.device.id)-\(.point.key)"` | 插值内部同样执行用户 AST 校验。 |
+| 多字段对象构造 | `{id: device.id, ts: timestamp}` | `{id: .device.id, ts: .timestamp, kw: (.values.w / 1000)}` | 对象作为一个值写入指定输出路径。 |
 | 长度 / 聚合函数 | `length(points)` / `max(points[*].v)` | `(.points \| length)` / `([.points[].v] \| max)` | 函数为滤镜形式，通过 `\|` 传入 |
+| 过滤后求和 | ``sum(numbers[?@ > `1.5`])`` | `([.numbers[] \| select(. > 1.5)] \| add)` | 空数组经 `add` 得到 `null`。无匹配项时需要返回 `0`，请用 `add // 0`。 |
+| 键名与拼接 | `join('-', keys(values))` | `.values \| keys \| join("-")` | 分隔符须为字符串字面量，UTF-8 字节上限为 `max(1, maxValueBytes / maxValueNodes)`，默认 64 字节。 |
 | 类型转换 | `to_string(value)` / `to_number(s)` | `(.value \| tostring)` / `(.s \| tonumber)` | 名称无下划线 |
 
 ---
@@ -1692,9 +1558,11 @@ zeroize = { version = "1.9.1", features = ["derive"] }
 
 # --- Observability, Mapping, Diagnostics & System (Stage 2 S2.1/S2.8, Stage 3 S3.2, Stage 5 S5.3) ---
 prometheus-client = "0.26.0"
-jaq-core = { version = "3.1.2", default-features = false }
-jaq-std = { version = "3.0.4", default-features = false }
-jaq-json = { version = "2.0.3", default-features = false, features = ["serde_json"] }
+jaq-core = { version = "3.2.0", default-features = false }
+jaq-std = { version = "3.0.5", default-features = false }
+jaq-json = { version = "2.0.4", default-features = false }
+serde_json = "1.0.158"
+url = { version = "2.5.9", features = ["serde"] }
 async-compression = { version = "0.4.56", features = ["tokio", "gzip", "zstd", "brotli"] }
 async_zip = { version = "0.0.19", features = ["tokio", "deflate"] }
 pcap-file = "3.0.0"
@@ -1818,7 +1686,7 @@ deny = [
     { name = "bcrypt", reason = "Replaced by argon2 0.6.0 (Argon2id)" },
     { name = "validator", reason = "Standardized on garde 0.23.0" },
     { name = "prometheus", reason = "Replaced by official prometheus-client 0.26.0" },
-    { name = "jmespath", reason = "Replaced by jaq-core 3.1.2" },
+    "jmespath",
     { name = "maitake-sync", reason = "Replaced by tokio-util CancellationToken" },
     { name = "triomphe", reason = "Replaced by std::sync::Arc" },
     { name = "futures-intrusive", reason = "Retired with sqlx-sqlite/zip_stream forks" },
@@ -1890,7 +1758,7 @@ fi
 | **基线现状 (`main`)** | **29** | **1,428,961** | **11 (+1 间接)** | `http 0.2+1.4`、`h2 0.3+0.4` | 冻结密码库、148k 冗余 xtask、高维护税 |
 | **Stage 0 (`S0.1`) 结束** | **29** (0) | **1,428,961** | 11 (+1 间接) | `http 0.2+1.4`、`h2 0.3+0.4` | 双仓 `refactor/v1`、过渡 `ci-pr.yml` + Stage 0 `deny.toml`（显式白名单豁免 `dnp3`）、`resolver = "3"` + `panic = "unwind"` |
 | **Stage 1 (`S1.1`–`S1.3` · M1 Gate)** | **26** (-3) | **1,393,694** | 11 (+1 间接) | `http 0.2+1.4`、`h2 0.3+0.4` | 删 97% `xtask` + 清 `ng_measurement` + 解 `=` 锁死；`S1.3` 删 `aws-lc-rs`/`pkcs5`/`scrypt` 回归 `aws-lc-rs >= 1.20.0`、运行期拒用 `Basic128Rsa15` 和 `Basic256` |
-| **Stage 2 (`S2.1`–`S2.5` + Track B `S2.6`–`S2.9`)** | **16** (-10) | **~352,600** *(删 1,022,233 行 + 6 协议薄 Fork 剥 `ByteBudget`)* | **3** *(仅剩 `sqlx-sqlite`、`actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | Track A：`jaq-core 3.1.2`、方案 B 切 crates.io `sfio-rustls-config 0.4.0`、`PATCH_MANIFEST.toml`、`async-opcua 0.20.1`（删 7 外围 Fork）、`tokio 1.55.1`（最小特性）；Track B 并行建成 `types`/`macros`/`spi`/`ng-netd`（`zbus 6.0`）/`ng-iec61850-lint` |
+| **Stage 2 (`S2.1`–`S2.5` + Track B `S2.6`–`S2.9`)** | **16** (-10) | **~352,600** *(删 1,022,233 行 + 6 协议薄 Fork 剥 `ByteBudget`)* | **3** *(仅剩 `sqlx-sqlite`、`actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | Track A：`jaq-core 3.2.0`、方案 B 切 crates.io `sfio-rustls-config 0.4.0`、`PATCH_MANIFEST.toml`、`async-opcua 0.20.1`（删 7 外围 Fork）、`tokio 1.55.1`（最小特性）；Track B 并行建成 `types`/`macros`/`spi`/`ng-netd`（`zbus 6.0`）/`ng-iec61850-lint` |
 | **Stage 3 (`S3.1`–`S3.5` · M2 Gate)** | **13** (-3) | **~256,800** | **2** *(仅剩 `actix-http`、`h2`)* | `http 0.2+1.4`、`h2 0.3+0.4` | `S3.1` 一次性写对 `sea-orm 2.0.4` + `sea-orm-migration 2.0.4` + `argon2 0.6.0`（删 3 DB Fork）；`S3.2` `prometheus-client 0.26.0` + `mqtt_checkpoint.bin` 原子快照 |
 | **Stage 4 (`S4.5` + `S4.7` · M3 Gate)** | **7** (-6) | **~156,000** *(6 薄协议 Fork 基线 + <750 行 diff + 豁免 `dnp3`)* | **0** | **彻底清零（单一 `http 1.x` + `h2 0.4`）** | `S4.5` 一次性写对 `axum 0.8.9`/`hyper 1.13`/`garde 0.23.0`/`tower_governor 0.8.0`/`governor 0.10.4`/`utoipa 6.0.0`/`rust-embed 8.13.0`（删 5 Web 栈 Fork）；`S4.7` 解散 `ng-gateway-runtime`/`plugin-runtime`/`utils` + `triomphe` + `maitake_sync::Spinlock` + `ByteBudget`，全仓翻转 `edition = "2024"` + 全量 `deny.toml` |
 | **Stage 5 (`S5.1`–`S5.5`)** | **7** (0) | **~156,000** | **0** | **彻底清零** | `S5.1`–`S5.2` `tonic 0.14.11` + `tonic-prost 0.14`；`S5.3` `async_zip 0.0.19` + `pcap-file 3.0.0`；`S5.5` `gungraun 0.20.2` / `criterion 0.8.2` / `dhat 0.3.3` + `renovate.json5` |

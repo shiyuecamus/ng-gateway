@@ -4,7 +4,7 @@ use crate::{
     mapping::control::MappingControl,
     payload::{
         compiled::{CompiledUplinkPayload, CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
-        PayloadBuffer, RenderContext, UplinkEventKind, UplinkPayloadConfig,
+        ExprDialect, PayloadBuffer, RenderContext, UplinkEventKind, UplinkPayloadConfig,
     },
 };
 use ng_gateway_models::{sample::PointSample, value::NGValue};
@@ -89,8 +89,9 @@ fn all_four_formats_obey_exact_and_one_byte_short_output_ceilings() -> Result<()
         UplinkPayloadConfig::Kv { include_meta: true },
         UplinkPayloadConfig::TimeseriesRows { include_meta: true },
         UplinkPayloadConfig::MappedJson {
+            expr_dialect: ExprDialect::JqV1,
             limits: Default::default(),
-            config: [("selected".into(), "device.name".into())]
+            config: [("selected".into(), ".device.name".into())]
                 .into_iter()
                 .collect(),
         },
@@ -394,19 +395,20 @@ fn check_telemetry_payload(
 #[test]
 fn compiled_routes_reuse_mappings_and_release_their_budget() -> Result<(), Box<dyn Error>> {
     let mapped = UplinkPayloadConfig::MappedJson {
+        expr_dialect: ExprDialect::JqV1,
         config: [
-            ("dev", "device.name"),
+            ("dev", ".device.name"),
             (
                 "temp",
-                "data.Telemetry.values[?pointKey=='temp'].value | [0]",
+                r#"[.data.Telemetry.values[] | select(.pointKey == "temp") | .value][0]"#,
             ),
             (
                 "wide_i64",
-                "data.Telemetry.values[?pointKey=='wide_i64'].value | [0]",
+                r#"[.data.Telemetry.values[] | select(.pointKey == "wide_i64") | .value][0]"#,
             ),
             (
                 "wide_u64",
-                "data.Telemetry.values[?pointKey=='wide_u64'].value | [0]",
+                r#"[.data.Telemetry.values[] | select(.pointKey == "wide_u64") | .value][0]"#,
             ),
         ]
         .into_iter()

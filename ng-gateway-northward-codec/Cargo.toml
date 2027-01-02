@@ -9,12 +9,14 @@ description = "Bounded northward payload encoding, routing, and mapping for Gate
 
 [dependencies]
 chrono.workspace = true
-jmespath = { version = "0.5.0", features = ["sync"] }
+jaq-core.workspace = true
+jaq-std.workspace = true
+jaq-json.workspace = true
 ng-gateway-models.workspace = true
 ng-gateway-plugin-wire.workspace = true
 ng-gateway-sdk.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true, features = ["arbitrary_precision", "float_roundtrip", "raw_value"] }
 thiserror = "2.0.21"
 tracing.workspace = true
 

@@ -4,7 +4,7 @@ use crate::config::KafkaPluginConfig;
 use ::tokio_util::sync::CancellationToken;
 use ng_gateway_northward_codec::payload::{
     compiled::{CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
-    UplinkEventKind, UplinkPayloadConfig,
+    ExprDialect, UplinkEventKind, UplinkPayloadConfig,
 };
 use ng_gateway_sdk::{
     admission::ByteBudget as SdkByteBudget,
@@ -155,6 +155,7 @@ async fn full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_fai
     bad_syntax.uplink.device_connected.topic = "fixed".into();
     bad_syntax.uplink.device_connected.key = "device".into();
     bad_syntax.uplink.device_connected.payload = UplinkPayloadConfig::MappedJson {
+        expr_dialect: ExprDialect::JqV1,
         limits: Default::default(),
         config: [("value".into(), "[".into())].into_iter().collect(),
     };
@@ -167,10 +168,9 @@ async fn full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_fai
     config.uplink.device_connected.topic = "fixed".into();
     config.uplink.device_connected.key = "device".into();
     config.uplink.device_connected.payload = UplinkPayloadConfig::MappedJson {
+        expr_dialect: ExprDialect::JqV1,
         limits: Default::default(),
-        config: [("value".into(), "unknown_fn(@)".into())]
-            .into_iter()
-            .collect(),
+        config: [("value".into(), "empty".into())].into_iter().collect(),
     };
     let plan = compile_plan(194, "fixture", &config)?;
     assert_eq!(plan.device_connected.compile_count(), 1);

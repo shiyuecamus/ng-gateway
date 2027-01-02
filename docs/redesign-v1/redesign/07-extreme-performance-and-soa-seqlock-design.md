@@ -17,7 +17,7 @@
 | **北向遥测语义与编码** | **不默认提供轻量标量 JSON 模式**，100% 保留完整 15 字段语义遥测结构；性能聚焦于**消灭伪 JSON 测长、列式紧凑批次 `ColumnarBatch`、零中间 `Value` 单遍流式直写复用 `BytesMut`（`itoa`/`ryu` + 秒级时间戳缓存）** | 彻底消灭 [`canonical_batch.rs#L312`](../../../ng-gateway-core/src/northward/canonical_batch.rs#L312) 逐点 `serde_json::to_writer` 伪测长与逐点 `Arc<CanonicalPointEntry>` 分配风暴 |
 | **插件运行时拓扑** | 14 个内置驱动/插件**仅在组合根 `ng-gateway-bin` 静态编译装配**（共享单一多线程 Tokio Runtime，经 `ng-gateway-spi` 的 `MonomorphizedDriverRunner<D>` + `ChannelRuntimeHandle` 接入 `ng-gateway-core`，保持 `ng-gateway-core` 零驱动依赖与 32-Crate 并行 DAG）；外部第三方插件走独立子进程 gRPC-UDS（**Phase 1 同步落地双轨**：微批流 + Linux `memfd + SCM_RIGHTS + eventfd` 无锁 SPSC） | 彻底消灭 15 套单核 Runtime（`plugin_worker_threads=1`）、热路径 `dladdr` 全局锁、逐点 C ABI 回调、`ByteBudget` 级联 CAS 乒乓与 47 MB 重复代码段 |
 | **边缘降噪过滤** | 全驱动补齐**数值死区（Absolute / Percent Deadband）+ 最小/最大上报间隔**，直接接入 SoA 写路径 | 消除高频微幅模拟量噪声触发的无意义 `DirtyQueue` 唤醒与北向扇出风暴 |
-| **映射引擎与指标库** | 北向 `mapped_json` 升级 **`jaq-core 3.1.2`**（+ 简单路径直投 Fast Path）；指标库升级 **`prometheus-client 0.26.0`**（零全局锁） | 消除 `third-party/jmespath` Fork、三重中间树物化与 [`metrics/northward.rs#L204-L216`](../../../ng-gateway-common/src/metrics/northward.rs#L204-L216) `RwLock::write()` 争用 |
+| **映射引擎与指标库** | 北向 `mapped_json` 升级 **`jaq-core 3.2.0`**（+ 简单路径直投 Fast Path）；指标库升级 **`prometheus-client 0.26.0`**（零全局锁） | S2.1 已移除 `third-party/jmespath`，纯路径跳过 VM。指标改造另行处理 [`metrics/northward.rs#L204-L216`](../../../ng-gateway-common/src/metrics/northward.rs#L204-L216) `RwLock::write()` 争用 |
 | **编译与存储基线** | `[profile.release]` 切换 **`opt-level = 3` + `panic = 'unwind'` + `lto = true` + `codegen-units = 1`**（+ 可选 PGO/BOLT）；SQLite 切 **`WAL + FULL`** + 常驻连接；ThingsBoard Checkpoint 独立原子快照文件 | 释放循环向量化与 `catch_unwind` 隔离有效性；根除 SQLite `DELETE+EXTRA` + `max_lifetime=5s` 写锁死锁与闪存磨损 |
 
 ---
@@ -1539,11 +1539,12 @@ impl FastSemanticJsonWriter {
 }
 ```
 
-#### 4) 北向 `mapped_json` 升级 `jaq-core 3.1.2` + 简单路径直投 Fast Path
+#### 4) 北向 `mapped_json` 升级 `jaq-core 3.2.0` + 简单路径直投 Fast Path
 
-现网 [`ng-gateway-northward-codec/src/mapping/mod.rs`](../../../ng-gateway-northward-codec/src/mapping/mod.rs) 依赖私有 Fork `third-party/jmespath`，每条消息经历 `Variable` 堆树 → `serde_json::Value` 堆树 → `Map` 拷贝 → `serde_json::to_writer` **四重物化**。重构为两层架构：
-1. **Tier A（编译期识别直投 Fast Path，覆盖 ~90% 工业映射规则）**：若规则表达式为纯字段路径引用（如 `.device.name`、`.payload.values[].value`、常量字面量、单步字段重命名），编译期直接生成紧凑字节码 `DirectProjectionOp`，执行期直接从 `ColumnarBatch` 单遍流式写入目标 `BytesMut`，**0 中间树分配**；
-2. **Tier B（通用表达式回退至上游 `jaq-core 3.1.2` + `jaq-std`）**：彻底删除 `third-party/jmespath` Fork！利用 `jaq-core 3.1.2` 的零拷贝流式过滤迭代器（`Filter::run`）与自定义有界步数执行器（取代旧 `MappingLimits::max_work_units`），结果直接流式写入 `BytesMut`，彻底省去二次 `serde_json::to_value` 拷贝。
+S2.1 已在 [北向 codec](../../../ng-gateway-northward-codec/src/mapping/mod.rs) 原位移除 `third-party/jmespath`。两条路径共用规范 JSON 输入及同一事件的截止时间。
+
+1. `DirectPath` 在配置期识别 `.device.name` 等纯字段路径，执行时直接取值。字段缺失返回 `null`。
+2. 复杂表达式按 `jq_v1` 白名单编译。事件中首次使用时构建 jaq 输入，后续规则共享。数组收集可能先于结果检查发生，因此必须在用户 AST 中拒绝嵌套迭代及笛卡尔放大。单次同步求值不可抢占，默认 50 ms 协作式预算与原始绝对截止时间取较早者。
 
 ### 3.3 无锁/细粒度分片 `LatestDelivery` 与固定池 Worker
 
@@ -2108,7 +2109,7 @@ pub struct AtomicDeviceCounters {
      - `soa_seqlock_write_blob_and_read`（目标 ≤ 65 ns/pt）；
      - `fast_semantic_json_writer_15fields`（目标 ≤ 220 ns/pt，对比旧 `serde_json` ~1,800 ns 断言 ≥ 8× 加速）；
      - `dirty_queue_2level_mark_and_steal`（100,000 点中 1 点变脏提取 ≤ 150 ns）；
-     - `jaq_core_mapped_json_fast_vs_eval`（验证 Direct Projection Fast Path 0 中间树分配）。
+     - `jaq_core_mapped_json_fast_vs_eval`（比较同一输入下纯路径取值与 VM 求值的耗时及分配）。
 
 ### 6.3 6 大端到端全链路压测场景与量化验收门槛
 
@@ -2141,7 +2142,7 @@ pub struct AtomicDeviceCounters {
 | :---: | :--- | :--- | :--- |
 | **Stage 0**<br/>(`S0.1`) | 根 `Cargo.toml` 切 `resolver = "3"` 与 `[profile.release]` **`opt-level = 3` + `panic = "unwind"` + `lto = true` + `codegen-units = 1`**，释放循环向量化与任务级 `catch_unwind` 隔离有效性 | 无（Day 1 首 PR） | `ci-pr.yml` 基础构建全绿；Release 构建不再触发全局 `SIGABRT` |
 | **Stage 1**<br/>(`S1.1` – `S1.2`) | 1. **`S1.1`**：删除现网空壳伪压测 `gateway_bench.rs`（原 `ReadBenchmarkIngress` 丢弃数据）与 124.6 MB 旧 `results/`，搭建 L1 **`gungraun`** 确定性指令数基准目录骨架；<br/>2. **`S1.2`**：彻底清除 53 个源文件的 `#[cfg(ng_measurement)]` 生产插桩与旧 `.cargo/config.toml` 配置 | `S0.1` | `rg ng_measurement` 结果为 0；旧伪压测清零；L1 `gungraun` 骨架可编译 |
-| **Stage 2**<br/>(`S2.1`, `S2.5` – `S2.7`) | 1. **`S2.1`**：撤 `third-party/jmespath`，北向 `mapped_json` 迁 **`jaq-core 3.1.2`**（+ Direct Projection Fast Path，零中间树分配）；<br/>2. **`S2.5`**：撤 `third-party/tokio`，切 crates.io 上游 **`tokio 1.55.1`**（精确子特性，严禁 `full`/`tracing`）；<br/>3. **`S2.6` – `S2.7`**：在 `ng-gateway-types` 压缩 `NGValue`(≤24B) 与 `PointSample`(48B + `Box<ColdSampleMeta>`)，废除 `Shared<T>` 与 `normalize_sample` 拷贝，定义 `DeadbandPolicy`（Absolute / Percent）+ `min/max_report_interval_ms`；在 `ng-gateway-spi` 落地 `MonomorphizedDriverRunner<D>` 与 P2 `OutboxBuffer` / `DeliveryPolicyMode` / `is_replay` 挂点 | `S1.3`（M1 Gate） | 编译期 `size_of` 断言全通过；全工作区使用上游 `tokio 1.55.1` 编过且单测全绿；`jaq-core` 表达式单测全绿 |
+| **Stage 2**<br/>(`S2.1`, `S2.5` – `S2.7`) | 1. **`S2.1`**：撤 `third-party/jmespath`，北向 `mapped_json` 迁 **`jaq-core 3.2.0`**（纯路径跳过 VM）；<br/>2. **`S2.5`**：撤 `third-party/tokio`，切 crates.io 上游 **`tokio 1.55.1`**（精确子特性，严禁 `full`/`tracing`）；<br/>3. **`S2.6` – `S2.7`**：在 `ng-gateway-types` 压缩 `NGValue`(≤24B) 与 `PointSample`(48B + `Box<ColdSampleMeta>`)，废除 `Shared<T>` 与 `normalize_sample` 拷贝，定义 `DeadbandPolicy`（Absolute / Percent）+ `min/max_report_interval_ms`；在 `ng-gateway-spi` 落地 `MonomorphizedDriverRunner<D>` 与 P2 `OutboxBuffer` / `DeliveryPolicyMode` / `is_replay` 挂点 | `S1.3`（M1 Gate） | 编译期 `size_of` 断言全通过；全工作区使用上游 `tokio 1.55.1` 编过且单测全绿；`jaq-core` 表达式单测全绿 |
 | **Stage 3**<br/>(`S3.1` – `S3.5`) | 1. **`S3.1`**：SQLite 切 **`WAL + FULL` + `mmap_size = 0`** + 常驻连接；<br/>2. **`S3.2`**：`ng-gateway-common` 升级 **`prometheus-client 0.26.0`**（零全局 `RwLock`）+ `CoarseWallClock` + `AtomicDeviceCounters`，ThingsBoard Checkpoint 拆为独立原子快照文件 `mqtt_checkpoint.bin`；<br/>3. **`S3.3` – `S3.5`**：14 内置驱动/插件静态化至 `ng-gateway-spi`，统一 `connect_tcp_metered` `TCP_NODELAY` & `SO_KEEPALIVE`，修复 Modbus `execute_group` 逐点 `Vec` 分配，落地 `FastSemanticJsonWriter`（保留完整 15 字段 + `Rfc3339SecCache` + 复用 `BytesMut`） | `S2.5` – `S2.7` | SQLite 写压测 ≥ 5,000 ops/s 且 `mmap_size == 0`；Modbus 采集 `allocs/pt → 0`；完整 15 字段语义 JSON 编码 ≤ 220 ns/pt；14 驱动零 FFI 静态编过（M2 Gate） |
 | **Stage 4**<br/>(`S4.1` – `S4.2`, `S4.4`, `S4.7`) | 1. **`S4.1`**：落地 0-`unsafe` ARM64 Sound **`SoA + Per-Slot Seqlock`**（`ChannelSoaStore`：`AtomicHotSlot` 64B 全 `generation` 字段 + 64 位 `cold_gen` + `BlobColumn` + `ColdMetaColumn` + 零触冷列）+ **`ChannelSoaStore::migrate_for_topology`** 热更新零闪烁继承 + 数值死区/上报间隔过滤 + 分片 2 级位图 `DirtyQueue`（一次锁整批 `steal`）+ **Miri/Loom** 并发检验；<br/>2. **`S4.2`**：落地分片并行 **`ShardedForwarder`** + `ColumnarBatch` + `O(1)` 估算（彻底删除 `measure_json_bytes`）+ 修复丢唤醒后的无锁分片 **`StripedAppInbox`** + 固定池 Worker + 无锁 **`LatestDelivery`**（`DeliveryId(u64)` + 3-Epoch 零等待校验 + P2 `OutboxBuffer` 挂点）；<br/>3. **`S4.4`**：14 内置驱动/插件仅在组合根 `ng-gateway-bin` 静态直连共享单一多线程 Tokio Runtime，删除 35k `native` FFI 与热路径 `dladdr` 全局锁；<br/>4. **`S4.7`**：彻底移除 `ng-gateway-runtime` / `plugin-runtime` / `third-party/triomphe` / **`maitake_sync::Spinlock`** / `WorkerAllocator` 与全部 `ByteBudget` / `ByteLease` / `DataLease` 残留，全仓收口 `edition = "2024"` | `S3.1` – `S3.5`（M2 Gate） | `cargo miri test` 零 UB 零泄漏 + `loom` 全交错通过；`criterion` 单槽读写 ≤ 20 ns；100k pts/s 内存压测无丢唤醒、热路径 0 堆分配；4 路北向零 `Mutex` 争用、零 1–8ms 睡眠；1 Runtime / 0 `ByteBudget`（M3 Gate） |
 | **Stage 5**<br/>(`S5.2`, `S5.5`) | 1. **`S5.2`**：外部插件落地双轨 gRPC-UDS + Linux `memfd + SCM_RIGHTS + eventfd` 无锁 SPSC 共享内存环；<br/>2. **`S5.5`**：全面落地文档 15 **L1–L3** 性能自动化套件（L1 `gungraun 0.20.2` M1–M7 指令数门禁 + L2 `criterion 0.8.2`/`dhat 0.3.3` 0 堆分配断言 + L3 零侵入全链路 **`ng-gateway-bench` S1–S8** [涵盖本文 S1–S6 核心数据面场景] + `ci-bench.yml`）；固化 3 档边缘硬件 **`jemalloc` (`MALLOC_CONF`)**、Linux **PGO / 可选 BOLT** 构建脚本与性能回归红线门禁 | `S4.7`（M3 Gate） | L1 `gungraun` / L2 `dhat` 0 分配 / L3 `ng-gateway-bench` S1–S8 全部通过量化门槛（x86_64 ≥ 400k–500k+ pts/s，4C ARM64 ≥ 150k–200k+ pts/s，p99 < 0.35ms）；双进程 `memfd` 压测达标 |

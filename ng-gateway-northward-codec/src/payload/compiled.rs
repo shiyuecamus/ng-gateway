@@ -1,12 +1,13 @@
 //! Activation-time pre-compiled uplink payload and routing plans.
 //!
-//! Compiles routing templates (with app-invariant constant folding) and JMESPath `MappedJson`
+//! Compiles routing templates (with app-invariant constant folding) and jq `MappedJson`
 //! specs **once** when a plugin activates, charging retained plan memory against the plugin's
-//! original [`ByteBudget`]. Hot-path deliveries execute zero template parsing and zero JMESPath
+//! original [`ByteBudget`]. Hot-path deliveries execute zero template parsing and zero jq
 //! expression compilation.
 
 use super::{
-    encode_mapped_output, ControlledWriter, RenderContext, UplinkEventKind, UplinkPayloadConfig,
+    encode_mapped_output, ControlledWriter, ExprDialect, RenderContext, UplinkEventKind,
+    UplinkPayloadConfig,
 };
 use crate::{
     codec::{encode_uplink, EncodeError, NorthwardUplinkFormat},
@@ -20,7 +21,7 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::runtime_api::NorthwardRuntimeApi,
 };
-use std::{borrow::Cow, io::Write, sync::Arc};
+use std::{borrow::Cow, io::Write, sync::Arc, time::Instant};
 
 /// Pre-compiled uplink payload encoder for one event class.
 #[derive(Debug, Clone)]
@@ -37,7 +38,7 @@ pub enum CompiledUplinkPayload {
         /// Whether to enrich each row with configured `data_type`.
         include_meta: bool,
     },
-    /// Activation-compiled JMESPath mapping with static AST dependency summary.
+    /// Activation-compiled mapping with direct paths and jq filters.
     MappedJson {
         /// Immutable pre-compiled mapping reused across all deliveries in this generation.
         compiled: Arc<CompiledMappedJson>,
@@ -58,8 +59,11 @@ impl CompiledUplinkPayload {
             UplinkPayloadConfig::TimeseriesRows { include_meta } => Ok(Self::TimeseriesRows {
                 include_meta: *include_meta,
             }),
-            UplinkPayloadConfig::MappedJson { config, limits } => {
-                limits.validate_config(config)?;
+            UplinkPayloadConfig::MappedJson {
+                expr_dialect: ExprDialect::JqV1,
+                config,
+                limits,
+            } => {
                 let compiled = CompiledMappedJson::compile_config(config, limits, control)?;
                 Ok(Self::MappedJson {
                     compiled: Arc::new(compiled),
@@ -78,7 +82,7 @@ impl CompiledUplinkPayload {
         }
     }
 
-    /// Returns `true` when this payload mode executes a compiled JMESPath mapping.
+    /// Returns `true` when this payload mode executes a compiled jq mapping.
     pub fn is_mapped(&self) -> bool {
         matches!(self, Self::MappedJson { .. })
     }
@@ -92,56 +96,47 @@ impl CompiledUplinkPayload {
         output: &mut impl Write,
     ) -> Result<(), EncodeError> {
         ctx.control.check()?;
-        let mut controlled = ControlledWriter {
-            output,
-            control: &ctx.control,
-        };
-        let output = &mut controlled;
-        match self {
-            Self::EnvelopeJson => encode_uplink(
-                NorthwardUplinkFormat::EnvelopeJson,
-                ctx.plugin_type.as_ref(),
-                ctx.app_id,
-                ctx.app_name.as_ref(),
-                view,
-                runtime,
-                output,
-            ),
-            Self::Kv { include_meta } => encode_uplink(
-                NorthwardUplinkFormat::Kv {
-                    include_meta: *include_meta,
-                },
-                ctx.plugin_type.as_ref(),
-                ctx.app_id,
-                ctx.app_name.as_ref(),
-                view,
-                runtime,
-                output,
-            ),
-            Self::TimeseriesRows { include_meta } => encode_uplink(
-                NorthwardUplinkFormat::TimeseriesRows {
-                    include_meta: *include_meta,
-                },
-                ctx.plugin_type.as_ref(),
-                ctx.app_id,
-                ctx.app_name.as_ref(),
-                view,
-                runtime,
-                output,
-            ),
+        let format = match self {
+            Self::EnvelopeJson => NorthwardUplinkFormat::EnvelopeJson,
+            Self::Kv { include_meta } => NorthwardUplinkFormat::Kv {
+                include_meta: *include_meta,
+            },
+            Self::TimeseriesRows { include_meta } => NorthwardUplinkFormat::TimeseriesRows {
+                include_meta: *include_meta,
+            },
             Self::MappedJson { compiled } => {
-                let mapped = compiled
-                    .apply_delivery_view(
-                        ctx.plugin_type.as_ref(),
-                        ctx.app_id,
-                        ctx.app_name.as_ref(),
-                        view,
-                        &ctx.control,
-                    )
-                    .map_err(EncodeError::Mapping)?;
-                encode_mapped_output(mapped, view, output)
+                let control = compiled.event_control(&ctx.control, Instant::now())?;
+                let mapped = compiled.apply_delivery_view(
+                    ctx.plugin_type.as_ref(),
+                    ctx.app_id,
+                    ctx.app_name.as_ref(),
+                    view,
+                    &control,
+                )?;
+                let result = encode_mapped_output(
+                    mapped,
+                    view,
+                    &mut ControlledWriter {
+                        output,
+                        control: &control,
+                    },
+                );
+                control.check()?;
+                return result;
             }
-        }
+        };
+        encode_uplink(
+            format,
+            ctx.plugin_type.as_ref(),
+            ctx.app_id,
+            ctx.app_name.as_ref(),
+            view,
+            runtime,
+            &mut ControlledWriter {
+                output,
+                control: &ctx.control,
+            },
+        )
     }
 }
 
@@ -172,9 +167,9 @@ pub struct CompiledUplinkRoute {
     pub key: CompiledRoutingTemplate,
     /// Pre-compiled payload plan.
     pub payload: CompiledUplinkPayload,
-    /// Exact number of JMESPath compilations executed for this route (`1` for mapped, `0` otherwise).
+    /// Number of mapping plans compiled for this route (`1` for mapped, `0` otherwise).
     compile_count: u64,
-    /// Retained memory lease covering compiled templates and JMESPath rules.
+    /// Retained memory lease covering compiled templates and jq rules.
     _lease: Option<ByteLease>,
 }
 
@@ -218,8 +213,8 @@ impl CompiledUplinkRoute {
             CompiledUplinkPayload::compile(spec.payload, &MappingControl::default())
                 .map_err(NorthwardError::from)?
         } else {
-            // Disabled routes still validate static syntax if MappedJson, without retaining heavy plans.
-            if let UplinkPayloadConfig::MappedJson { config, limits } = spec.payload {
+            // Check the limits of disabled routes without retaining their executable plans.
+            if let UplinkPayloadConfig::MappedJson { config, limits, .. } = spec.payload {
                 limits
                     .validate_config(config)
                     .map_err(NorthwardError::from)?;
@@ -333,7 +328,7 @@ impl CompiledUplinkPlan {
         route.enabled.then_some(route)
     }
 
-    /// Total activation-time JMESPath compilation count across all four event kinds.
+    /// Total activation-time mapping plan count across all four event kinds.
     pub const fn total_compile_count(&self) -> u64 {
         self.device_connected.compile_count()
             + self.device_disconnected.compile_count()

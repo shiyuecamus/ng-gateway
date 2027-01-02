@@ -2385,11 +2385,12 @@ async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
                         "key": "{{device_name}}",
                         "payload": {
                             "mode": "mapped_json",
+                            "exprDialect": "jq_v1",
                             "config": {
-                                "dev": "device.name",
-                                "wide_i64": "data.Telemetry.values[?pointKey=='wide_i64'].value | [0]",
-                                "wide_u64": "data.Telemetry.values[?pointKey=='wide_u64'].value | [0]",
-                                "escaped": "data.Telemetry.values[?pointKey=='escaped'].value | [0]"
+                                "dev": ".device.name",
+                                "wide_i64": r#"[.data.Telemetry.values[] | select(.pointKey == "wide_i64") | .value][0]"#,
+                                "wide_u64": r#"[.data.Telemetry.values[] | select(.pointKey == "wide_u64") | .value][0]"#,
+                                "escaped": r#"[.data.Telemetry.values[] | select(.pointKey == "escaped") | .value][0]"#
                             }
                         }
                     }
@@ -2609,9 +2610,10 @@ async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
                         "key": "{{device_name}}",
                         "payload": {
                             "mode": "mapped_json",
+                            "exprDialect": "jq_v1",
                             "config": {
-                                "dev": "device.name",
-                                "pulsar_val": "data.Telemetry.values[?pointKey=='pulsar_val'].value | [0]"
+                                "dev": ".device.name",
+                                "pulsar_val": r#"[.data.Telemetry.values[] | select(.pointKey == "pulsar_val") | .value][0]"#
                             }
                         }
                     }

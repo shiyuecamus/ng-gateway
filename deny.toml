@@ -24,16 +24,8 @@ ignore = [
     { id = "RUSTSEC-2026-0443", reason = "S4.5 remove the Actix test dependency during the Axum migration" },
     # chrono 0.4.45 (S3.1)
     { id = "RUSTSEC-2026-0543", reason = "S3.1 review unmaintained chrono with SeaORM time mappings and migrate the remaining users" },
-    # url 2.5.8 (S2.1)
-    { id = "RUSTSEC-2026-0592", reason = "S2.1 upgrade url to at least 2.5.9 across connectors" },
     # cookie 0.16.2 (S4.5)
     { id = "RUSTSEC-2026-0594", reason = "S4.5 retire the Actix cookie dependency and verify no affected version remains" },
-    # serde_json 1.0.154 (S2.1)
-    { id = "RUSTSEC-2026-0649", reason = "S2.1 upgrade serde_json to at least 1.0.157 for RawValue validation" },
-    # serde_json 1.0.154 (S2.1)
-    { id = "RUSTSEC-2026-0650", reason = "S2.1 upgrade serde_json to at least 1.0.157 for Value parsing" },
-    # serde_json 1.0.154 (S2.1)
-    { id = "RUSTSEC-2026-0659", reason = "S2.1 upgrade serde_json together with the other JSON fixes for map keys" },
     # zbus 6.0.0 (S2.8)
     { id = "RUSTSEC-2026-0724", reason = "S2.8 upgrade zbus for ng-netd and Core, including header handling" },
     # zbus 6.0.0 (S2.8)
@@ -99,8 +91,7 @@ deny = [
     { name = "openssl-sys", wrappers = ["rdkafka-sys"], reason = "Only librdkafka may link OpenSSL" },
     { name = "dnp3", wrappers = ["ng-driver-dnp3"], reason = "Keep the license exception inside the DNP3 driver" },
 
-    # S2.1 after the jaq migration
-    # "jmespath",
+    "jmespath",
     # S2.2 remove the local sfio-rustls-config patch and require crates.io.
     # { name = "sfio-rustls-config", wrappers = ["dnp3"] },
     # S2.5 remove the tokio fork and reject local patches, not upstream tokio.

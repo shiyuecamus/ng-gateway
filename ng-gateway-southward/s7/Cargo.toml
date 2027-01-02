@@ -15,7 +15,7 @@ ng-proto-s7 = { path = "../../ng-gateway-protocols/s7" }
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 serde.workspace = true
 serde_repr = { version = "0.1.21" }
-serde_json = { version = "1.0.154" }
+serde_json = { workspace = true }
 async-trait = { version = "0.1.92" }
 chrono = { version = "0.4.45" }
 arc-swap = { version = "1.9.2" }

@@ -1,4 +1,4 @@
-use ng_gateway_northward_codec::mapping::MappingLimits;
+use ng_gateway_northward_codec::{mapping::MappingLimits, payload::ExprDialect};
 use ng_gateway_sdk::{
     ui_schema::{
         EnumItem, Field, Group, Node, Operator, PluginConfigSchemas, RuleValue, Rules, UiDataType,
@@ -651,6 +651,7 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
     let topic_path = format!("downlink.{group_key}.topic");
     let payload_mode_path = format!("downlink.{group_key}.payload.mode");
     let payload_mapped_config_path = format!("downlink.{group_key}.payload.config");
+    let mapped_when = mapping_visibility(downlink_enabled_path, &enabled_path);
     let payload_filter_mode_path = format!("downlink.{group_key}.payload.filter.mode");
     let payload_filter_pointer_path = format!("downlink.{group_key}.payload.filter.pointer");
     let payload_filter_key_path = format!("downlink.{group_key}.payload.filter.key");
@@ -818,7 +819,9 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                     },
                     UnionCase {
                         case_value: json!("mapped_json"),
-                        children: vec![mapping_limits_field(format!("downlink.{group_key}.payload.limits")),
+                        children: vec![
+                            mapping_dialect_field(format!("downlink.{group_key}.payload.exprDialect"), mapped_when.clone()),
+                            mapping_limits_field(format!("downlink.{group_key}.payload.limits"), mapped_when.clone()),
                             Node::Field(Box::new(Field {
                                 path: payload_mapped_config_path.clone(),
                                 label: ui_text!(en = "Mapped Fields", zh = "映射字段"),
@@ -827,8 +830,8 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                                 order: Some(1),
                                 ui: Some(UiProps {
                                     help: Some(ui_text!(
-                                        en = "JSON object mapping: out_path -> expression. Example: {\"requestId\":\"header.requestId\",\"idempotencyKey\":\"header.idempotencyKey\",\"pointId\":\"body.pointId\",\"valueType\":\"body.valueType\",\"value\":\"body.value\",\"timestamp\":\"header.timestamp\"}",
-                                        zh = "JSON 对象映射：out_path -> expression。示例：{\"requestId\":\"header.requestId\",\"idempotencyKey\":\"header.idempotencyKey\",\"pointId\":\"body.pointId\",\"valueType\":\"body.valueType\",\"value\":\"body.value\",\"timestamp\":\"header.timestamp\"}"
+                                        en = r#"Each output path requires a jq expression that returns one value. A point write can use {"requestId":".header.requestId","idempotencyKey":".header.idempotencyKey","pointId":".body.pointId","valueType":".body.valueType","value":".body.value","timestamp":".header.timestamp"}"#,
+                                        zh = r#"每个输出路径对应的 jq 表达式必须返回一个值。写点可使用 {"requestId":".header.requestId","idempotencyKey":".header.idempotencyKey","pointId":".body.pointId","valueType":".body.valueType","value":".body.value","timestamp":".header.timestamp"}"#
                                     )),
                                     ..Default::default()
                                 }),
@@ -838,32 +841,7 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                                 }),
                                 // NOTE: `Union` itself has no `when`. Gate visibility by `enabled` to avoid
                                 // showing mapping fields for disabled events.
-                                when: Some(vec![
-                                    When {
-                                        target: downlink_enabled_path.into(),
-                                        operator: Operator::Eq,
-                                        value: json!(true),
-                                        effect: WhenEffect::Visible,
-                                    },
-                                    When {
-                                        target: enabled_path.clone(),
-                                        operator: Operator::Eq,
-                                        value: json!(true),
-                                        effect: WhenEffect::Visible,
-                                    },
-                                    When {
-                                        target: enabled_path.clone(),
-                                        operator: Operator::Eq,
-                                        value: json!(false),
-                                        effect: WhenEffect::Invisible,
-                                    },
-                                    When {
-                                        target: downlink_enabled_path.into(),
-                                        operator: Operator::Eq,
-                                        value: json!(false),
-                                        effect: WhenEffect::Invisible,
-                                    },
-                                ]),
+                                when: Some(mapped_when),
                             })),
                             Node::Field(Box::new(Field {
                                 path: payload_filter_mode_path.clone(),
@@ -1137,6 +1115,7 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
     let key_path = format!("uplink.{group_key}.key");
     let mode_path = format!("uplink.{group_key}.payload.mode");
     let payload_mapped_config_path = format!("uplink.{group_key}.payload.config");
+    let mapped_when = mapping_visibility(uplink_enabled_path, &enabled_path);
 
     // Only telemetry/attributes support kv / timeseries_rows payloads.
     // For deviceConnected/deviceDisconnected, keep payload modes minimal.
@@ -1275,50 +1254,29 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
     }
     payload_union_cases.push(UnionCase {
         case_value: json!("mapped_json"),
-        children: vec![mapping_limits_field(format!("uplink.{group_key}.payload.limits")),Node::Field(Box::new(Field {
-            path: payload_mapped_config_path.clone(),
-            label: ui_text!(en = "Mapped Fields", zh = "映射字段"),
-            data_type: UiDataType::Any,
-            default_value: Some(json!({})),
-            order: Some(1),
-            ui: Some(UiProps {
-                help: Some(ui_text!(
-                    en = "JSON mapping: out_path -> expression. Telemetry/attributes are wrapped in {mapped,samples,sampleContract:boot}; complete sample metadata is retained.",
-                    zh = "JSON 映射：out_path -> expression。遥测/属性输出使用 {mapped,samples,sampleContract:boot} 外层，始终保留完整样本元数据。"
-                )),
-                ..Default::default()
-            }),
-            rules: Some(Rules {
-                required: Some(RuleValue::Value(true)),
-                ..Default::default()
-            }),
-            when: Some(vec![
-                When {
-                    target: uplink_enabled_path.into(),
-                    operator: Operator::Eq,
-                    value: json!(true),
-                    effect: WhenEffect::Visible,
-                },
-                When {
-                    target: enabled_path.clone(),
-                    operator: Operator::Eq,
-                    value: json!(true),
-                    effect: WhenEffect::Visible,
-                },
-                When {
-                    target: enabled_path.clone(),
-                    operator: Operator::Eq,
-                    value: json!(false),
-                    effect: WhenEffect::Invisible,
-                },
-                When {
-                    target: uplink_enabled_path.into(),
-                    operator: Operator::Eq,
-                    value: json!(false),
-                    effect: WhenEffect::Invisible,
-                },
-            ]),
-        }))],
+        children: vec![
+            mapping_dialect_field(format!("uplink.{group_key}.payload.exprDialect"), mapped_when.clone()),
+            mapping_limits_field(format!("uplink.{group_key}.payload.limits"), mapped_when.clone()),
+            Node::Field(Box::new(Field {
+                path: payload_mapped_config_path.clone(),
+                label: ui_text!(en = "Mapped Fields", zh = "映射字段"),
+                data_type: UiDataType::Any,
+                default_value: Some(json!({})),
+                order: Some(1),
+                ui: Some(UiProps {
+                    help: Some(ui_text!(
+                        en = r#"Map output paths to jq expressions. Each must return one value. Use [...] for an array. Map the device name with {"device":".device.name"}. Telemetry and attributes retain the full samples alongside mapped and sampleContract."#,
+                        zh = r#"输出路径对应的 jq 表达式必须返回一个值，数组请用 [...] 构造。可用 {"device":".device.name"} 映射设备名。遥测和属性保留完整的 samples、mapped 和 sampleContract。"#
+                    )),
+                    ..Default::default()
+                }),
+                rules: Some(Rules {
+                    required: Some(RuleValue::Value(true)),
+                    ..Default::default()
+                }),
+                when: Some(mapped_when),
+            })),
+        ],
     });
 
     Node::Group(Group {
@@ -1502,15 +1460,128 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
     })
 }
 
-/// Operator-owned resource policy for mapped JSON, rendered only inside its payload case.
-fn mapping_limits_field(path: String) -> Node {
+/// The union selects a payload mode. The direction and the event must both be enabled.
+fn mapping_visibility(master: &str, event: &str) -> Vec<When> {
+    [
+        (master, true, WhenEffect::Visible),
+        (event, true, WhenEffect::Visible),
+        (event, false, WhenEffect::Invisible),
+        (master, false, WhenEffect::Invisible),
+    ]
+    .into_iter()
+    .map(|(target, enabled, effect)| When {
+        target: target.into(),
+        operator: Operator::Eq,
+        value: json!(enabled),
+        effect,
+    })
+    .collect()
+}
+
+/// Only newly created forms preselect the dialect. Existing mappings need an explicit choice.
+fn mapping_dialect_field(path: String, when: Vec<When>) -> Node {
     Node::Field(Box::new(Field {
-        path, label:ui_text!(en="Mapping resource limits",zh="映射资源上限"),
-        data_type:UiDataType::Any,
-        default_value:Some(json!(MappingLimits::default())),
-        order:Some(2), ui:Some(UiProps {help:Some(ui_text!(
-            en="Limits for rules, expression bytes, depth, value nodes/bytes and shared work units. Resource denial is never ignored by lossy mapping.",
-            zh="限制规则数、表达式字节、深度、值节点/字节及共享工作量；资源拒绝不会被容错映射忽略。")),..Default::default()}),
-        rules:None,when:None,
+        path,
+        label: ui_text!(en = "Expression dialect", zh = "表达式方言"),
+        data_type: UiDataType::Enum {
+            items: vec![EnumItem {
+                key: json!(ExprDialect::JqV1),
+                label: ui_text!(en = "jq (jq_v1)", zh = "jq (jq_v1)"),
+            }],
+        },
+        default_value: Some(json!(ExprDialect::JqV1)),
+        order: Some(0),
+        ui: Some(UiProps {
+            help: Some(ui_text!(
+                en = "Review every expression and convert it to jq before selecting jq_v1. Existing rules are never converted automatically.",
+                zh = "选择 jq_v1 前，请逐条检查并改写为 jq 语法。已有规则不会自动转换。"
+            )),
+            ..Default::default()
+        }),
+        rules: Some(Rules {
+            required: Some(RuleValue::Value(true)),
+            ..Default::default()
+        }),
+        when: Some(when),
     }))
+}
+
+/// One cooperative deadline covers input preparation, all rules and output validation.
+fn mapping_limits_field(path: String, when: Vec<When>) -> Node {
+    Node::Field(Box::new(Field {
+        path,
+        label: ui_text!(en = "Mapping resource limits", zh = "映射资源上限"),
+        data_type: UiDataType::Any,
+        default_value: Some(json!(MappingLimits::default())),
+        order: Some(4),
+        ui: Some(UiProps {
+            help: Some(ui_text!(
+                en = "Set limits for rules, expression bytes, depth, value nodes and bytes. All rules share evalTimeoutMs (default 50 ms) per event. Checks cannot interrupt a running jq operation. Cancellation, timeout and resource failures always stop mapping.",
+                zh = "限制规则数、表达式字节数、深度、值节点数和字节数。同一事件的所有规则共用 evalTimeoutMs（默认 50 毫秒）。超时检查无法抢占执行中的 jq 操作。取消、超时或资源不足时终止映射。"
+            )),
+            ..Default::default()
+        }),
+        rules: None,
+        when: Some(when),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_downlink_event_group, build_uplink_event_group, Node};
+    use ng_gateway_sdk::ui_text;
+    use serde_json::json;
+    use std::error::Error;
+
+    /// The form must hide the dialect and limits whenever it hides the mapping editor.
+    #[test]
+    fn mapped_payload_fields_follow_both_enable_switches() -> Result<(), Box<dyn Error>> {
+        let label = ui_text!(en = "Event", zh = "事件");
+        for (direction, group) in [
+            (
+                "uplink",
+                build_uplink_event_group("telemetry", label.clone(), 1),
+            ),
+            (
+                "downlink",
+                build_downlink_event_group("writePoint", label, 1),
+            ),
+        ] {
+            let Node::Group(group) = group else {
+                return Err("missing event group".into());
+            };
+            let case = group
+                .children
+                .iter()
+                .find_map(|node| match node {
+                    Node::Union(union) => union
+                        .mapping
+                        .iter()
+                        .find(|case| case.case_value == "mapped_json"),
+                    _ => None,
+                })
+                .ok_or("missing mapped_json case")?;
+            let master = format!("{direction}.enabled");
+            let event = format!("{}.enabled", group.id);
+            let expected = json!([
+                {"target":master,"operator":"Eq","value":true,"effect":"Visible"},
+                {"target":event,"operator":"Eq","value":true,"effect":"Visible"},
+                {"target":event,"operator":"Eq","value":false,"effect":"Invisible"},
+                {"target":master,"operator":"Eq","value":false,"effect":"Invisible"}
+            ]);
+            for suffix in ["config", "exprDialect", "limits"] {
+                let path = format!("{}.payload.{suffix}", group.id);
+                let field = case
+                    .children
+                    .iter()
+                    .find_map(|node| match node {
+                        Node::Field(field) if field.path == path => Some(field),
+                        _ => None,
+                    })
+                    .ok_or_else(|| format!("missing {path}"))?;
+                assert_eq!(serde_json::to_value(&field.when)?, expected, "{path}");
+            }
+        }
+        Ok(())
+    }
 }

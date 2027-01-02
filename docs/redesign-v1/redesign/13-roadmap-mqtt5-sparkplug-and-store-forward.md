@@ -13,12 +13,12 @@
 
 | 专项模块 | 归属阶段 | 核心战略目标 | 已锁定架构铁律（零偏差） |
 | :--- | :---: | :--- | :--- |
-| **模块 A：通用 `ng-plugin-mqtt`** | **P2**（Phase 2.1–2.3） | 填补全仓通用 **MQTT v5 + Protobuf / JSON + Sparkplug B 3.0（ISO/IEC 20237）** 空白，无缝对接自研 `ng` AIoT 平台与主流云/工业 Broker（EMQX / HiveMQ / VerneMQ / Mosquitto） | 底层锁定纯 Rust **`rumqttc-v5-next 0.35.0`**；标准/自定义模式下**高频遥测默认保留完整语义**（值 + 精确类型 + 质量位 + 源/收时间戳 + 新鲜度），`jaq-core 3.1.2` 承担自定义 JSON 重塑；Sparkplug B 3.0 原生按 ISO/IEC 20237 走数值 `alias` 紧凑 Protobuf 传输。 |
+| **模块 A：通用 `ng-plugin-mqtt`** | **P2**（Phase 2.1–2.3） | 填补全仓通用 **MQTT v5 + Protobuf / JSON + Sparkplug B 3.0（ISO/IEC 20237）** 空白，无缝对接自研 `ng` AIoT 平台与主流云/工业 Broker（EMQX / HiveMQ / VerneMQ / Mosquitto） | 底层锁定纯 Rust **`rumqttc-v5-next 0.35.0`**；标准/自定义模式下**高频遥测默认保留完整语义**（值 + 精确类型 + 质量位 + 源/收时间戳 + 新鲜度），`jaq-core 3.2.0` 承担自定义 JSON 重塑；Sparkplug B 3.0 原生按 ISO/IEC 20237 走数值 `alias` 紧凑 Protobuf 传输。 |
 | **模块 B：边缘断网续传 Store-and-Forward** | **P2**（Phase 2.2–2.3） | 解决工厂弱网/断网数小时至数天时历史遥测永久丢失问题，满足能源抄表、碳排合规与新能源集控刚性诉求 | **零新增 KV 引擎（严禁引入 `redb`/`fjall`）**；首选自研**低写放大分段 WAL 环形文件**（WAF ≈ 1.1×，备选每 App 独立 SQLite WAL），与主配置库 `ng-gateway.db` 物理隔离于 `data/state/northward/<plugin>/app_<app_id>/buffer/`；按 App 开关 `latest_only \| disk_store_and_forward`，**在线零写盘快路径**，仅断网/背压溢写，重连令牌桶限速补传。 |
 | **模块 C：纯 Rust `rskafka` 演进路线** | **P2**（Phase 2.3–2.4） | 破除 `ng-plugin-kafka` 对 C `librdkafka` + OpenSSL + `libsasl2` 的重型构建链依赖，解锁 ARM64/RISC-V/musl 零 C 依赖静态交叉编译 | 经 2026 生态核实，`rskafka 0.6.0` **尚不具备完全替换条件**（无 Kafka Consumer Group 协议、无 GSSAPI/Kerberos、无原生幂等生产者）；锁定 **Cargo Feature 双后端架构**（`kafka-pure-rust` 与 `kafka-rdkafka` 并行共存于统一 `KafkaTransportBackend` 抽象之后）。 |
 
 > [!IMPORTANT]
-> **本轮（Stage 0–6）强约束提醒**：虽然三大专项的完整编码实现排入 P2，但必须在 Stage 0–6 重构 `ng-gateway-spi`、北向插件运行时抽象、`data/state/northward/` 自治目录与 `jaq-core 3.1.2` 编解码底座时**一次性预留好精确 Trait、目录布局、序列化扩展点与配置 Schema 挂点**（详见[第四章预留点检查表](#42-本轮stage-06架构预留点强制检查表)），确保 P2 落地时**零破坏性变更、零数据库表重做、零 SPI 返工**。
+> **本轮（Stage 0–6）强约束提醒**：虽然三大专项的完整编码实现排入 P2，但必须在 Stage 0–6 重构 `ng-gateway-spi`、北向插件运行时抽象、`data/state/northward/` 自治目录与 `jaq-core 3.2.0` 编解码底座时**一次性预留好精确 Trait、目录布局、序列化扩展点与配置 Schema 挂点**（详见[第四章预留点检查表](#42-本轮stage-06架构预留点强制检查表)），确保 P2 落地时**零破坏性变更、零数据库表重做、零 SPI 返工**。
 
 ---
 
@@ -116,14 +116,14 @@ sequenceDiagram
 - **模式 1：`CustomV5`（标准/自定义协议模式）**：面向自研 `ng` AIoT 平台、公有云 IoT Hub 与企业自建 UNS；
 - **模式 2：`SparkplugB3`（Eclipse Sparkplug B 3.0 / ISO IEC 20237 模式）**：面向工业 SCADA / MES / 跨厂商互操作平台。
 
-#### 1.4.1 模式 1：标准/自定义协议模式（`ng_gateway.uplink.v1` Protobuf + 完整语义 JSON + `jaq-core 3.1.2`）
+#### 1.4.1 模式 1：标准/自定义协议模式（`ng_gateway.uplink.v1` Protobuf + 完整语义 JSON + `jaq-core 3.2.0`）
 
 ##### （1）高频遥测“完整语义默认保留”原则
 
 与部分精简网关“默认丢弃质量位与时间戳来源”的做法不同，`ng-plugin-mqtt` 在标准模式下严格遵循**完整语义保真默认原则**，与现网 [PointSample](../../../ng-gateway-models/src/sample/mod.rs#L229-L265) 和 [DataTimestamp](../../../ng-gateway-models/src/sample/time.rs#L97-L108) 的工业证据链对齐：
 - **每个采样点默认保留**：精确数值与类型（区分 `Int32`/`UInt32`/`Int64`/`Float32`/`Float64`/`Int128` 等全部 15 种 [DataType](../../../ng-gateway-models/src/value/data_type.rs#L8-L25)）、`SourceQuality`（`validity` + `test` + 可选原始 `RawQuality` 字节）、`Freshness`（`Unknown`/`Current`/`Recovering`/`Stale`）、`DataTimestamp`（源时标 / 网关接收时标 / 状态变更时标及其回退证据 `DataTimeFallback`）、`SampleUpdateKind`（`Observation`/`Freshness`/`SourceGap`）；
 - **带宽优化不靠阉割语义，而靠二进制 Protobuf + Topic Alias + 批量打包**：在 Proto3 编码下，未设定的冷字段（如 `raw_quality`、`time_quality`、`protocol_time`）占据 **0 字节**；同时 `DeviceTelemetryBatch` 将同设备同批次共用的 `device_id`/`device_name`/`channel_name`/`origin` 提取到批次头，单点体积可比完整 JSON 压缩 **65%–80%**，兼得工业级证据保真与低带宽！
-- 若客户对接第三方云平台确实需要特定扁平 JSON（如 `{ "temp": 23.5, "ts": 1735632000000 }`），显式配置 **`MappedJson`（`jaq-core 3.1.2`）** 显式声明裁剪与重塑规则，避免默认静默丢数据语义。
+- 若客户对接第三方云平台确实需要特定扁平 JSON（如 `{ "temp": 23.5, "ts": 1735632000000 }`），显式配置 **`MappedJson`（`jaq-core 3.2.0`）** 显式声明裁剪与重塑规则，避免默认静默丢数据语义。
 
 ##### （2）自研 `ng_gateway.uplink.v1` 完整 `.proto` 契约草图（对齐 `ng` 平台与 `prost 0.14`）
 
@@ -401,33 +401,27 @@ message DownlinkControlResponse {
 }
 ```
 
-##### （3）完整语义 JSON 与 `jaq-core 3.1.2` 自定义 JSON 重塑映射
+##### （3）完整语义 JSON 与 `jaq-core 3.2.0` 自定义 JSON 重塑映射
 
-本轮核心重构已锁定淘汰存在 fork 债务的 `third-party/jmespath`，迁移至纯 Rust、线程安全、性能与表达力远超 JMESPath 的 **`jaq-core 3.1.2`**（配合 `jaq-std`、`jaq-json`）。在 `ng-plugin-mqtt` 模式 1 中，JSON 编码复用统一升级后的 `ng-gateway-northward-codec`，提供 4 个清晰档位：
+S2.1 已移除 `third-party/jmespath`。P2 的 MQTT 自定义映射复用北向 codec 的 `jq_v1` 契约，依赖 `jaq-core 3.2.0`、`jaq-std 3.0.5` 和 `jaq-json 2.0.4`。
 
 1. **`EnvelopeJson`（完整语义默认）**：直接流式输出与上述 `UplinkEnvelope` 同构的完整 JSON（零中间 `serde_json::Value` 树分配，延续 [PayloadBuffer](../../../ng-gateway-northward-codec/src/payload/mod.rs#L33-L108) 有界流式写入）。
 2. **`Kv` / `TimeseriesRows`（标准结构化快模式）**：按 `include_meta` 保留 `data_type`/`quality`/`freshness`/`data_time`。
-3. **`JaqMappedJson`（`jaq-core 3.1.2` 任意重塑模式）**：
-   - **配置期预编译**：App 启动或配置热更新时，使用 `jaq_core::load::Loader` + `jaq_core::Compiler::default().with_funs(...)` 将用户提供的 `jq` 表达式编译为不可变线程安全过滤器 `Arc<CompiledJaqFilter>`；语法错误在保存配置时即被 422 拦截，运行时零解析开销。
-   - **示例（将完整语义网关遥测映射为某公有云或自定义 UNS 格式）**：
-     ```jq
-     {
-       "device": .device_name,
-       "ts": (.batch_ts_ms),
-       "metrics": (.samples | map({
-         key: .point_key,
-         value: {
-           "v": .value,
-           "q": .source_quality.validity,
-           "t": .data_time.time_ms
-         }
-       }) | from_entries)
+3. **`mapped_json`** 需明确填写 `exprDialect`。每个输出路径仅允许一个 JSON 值。下例使用规范遥测输入，保留完整的样本外层。
+
+   ```json
+   {
+     "mode": "mapped_json",
+     "exprDialect": "jq_v1",
+     "config": {
+       "device": ".device.name",
+       "ts": ".ts_ms",
+       "metrics": "[.data.Telemetry.values[] | {key: .pointKey, value: .value}]"
      }
-     ```
-   - **安全与资源护栏**：由于 `jq` 语言支持递归与笛卡尔积展开，执行器必须对每次求值强制施加三重有界限制：
-     - 最大输出字节数 `max_output_bytes`（默认 `256 KiB`，由有界 `PayloadBuffer` 硬拦截）；
-     - 单次求值最大产出结果数 `max_outputs = 1`（或允许 `split_array` 模式最多展开 `<= 64` 条子消息）；
-     - 最大求值时间/迭代步数上限（如 `max_eval_steps = 10_000`），防止配置错误写出死循环表达式拖垮北向 Worker。
+   }
+   ```
+
+   编译时检查用户 AST 和函数白名单。求值时检查深度、节点数和字节上限，所有规则共享默认 50 ms 协作式超时。单次同步求值不可抢占，第二条结果立即拒绝。
 
 ---
 
@@ -553,7 +547,7 @@ Sparkplug B 3.0 推荐在 `Metric.properties`（`PropertySet`）中通过标准�
 
 | 阶段 | 交付里程碑 | 核心交付内容 | 验收与测试标准 |
 | :--- | :--- | :--- | :--- |
-| **Phase 2.1** | **基础 MQTT v5 + 标准 Protobuf / JSON / `jaq`** | - 基于 `rumqttc-v5-next 0.35.0` 落地 `ng-plugin-mqtt` 核心会话循环、TLS（`rustls` + mTLS）、基础鉴权与单文件二进制 `SessionStore`；<br>- 落地 `ng_gateway.uplink.v1` `.proto` 编码、完整语义 JSON、`jaq-core 3.1.2` 自定义 JSON 映射；<br>- 落地 `Topic Alias` LRU 协商、`Payload Format Indicator`、`User Properties`、`Receive Maximum` 与双泳道隔离。 | - 对接 EMQX 5.x / HiveMQ / Mosquitto 2.x 集成测试全绿；<br>- 10 万点/秒遥测压测下启用 Topic Alias 较 3.1.1 带宽下降 ≥ 35%，Protobuf 载荷体积较 JSON 下降 ≥ 65%；<br>- `data/state/northward/mqtt/app_<id>/mqtt_checkpoint.bin` 断电模拟测试零损坏、不碰主库。 |
+| **Phase 2.1** | **基础 MQTT v5 + 标准 Protobuf / JSON / `jaq`** | - 基于 `rumqttc-v5-next 0.35.0` 落地 `ng-plugin-mqtt` 核心会话循环、TLS（`rustls` + mTLS）、基础鉴权与单文件二进制 `SessionStore`；<br>- 落地 `ng_gateway.uplink.v1` `.proto` 编码、完整语义 JSON、`jaq-core 3.2.0` 自定义 JSON 映射；<br>- 落地 `Topic Alias` LRU 协商、`Payload Format Indicator`、`User Properties`、`Receive Maximum` 与双泳道隔离。 | - 对接 EMQX 5.x / HiveMQ / Mosquitto 2.x 集成测试全绿；<br>- 10 万点/秒遥测压测下启用 Topic Alias 较 3.1.1 带宽下降 ≥ 35%，Protobuf 载荷体积较 JSON 下降 ≥ 65%；<br>- `data/state/northward/mqtt/app_<id>/mqtt_checkpoint.bin` 断电模拟测试零损坏、不碰主库。 |
 | **Phase 2.2** | **下行控制闭环与企业级特性** | - 落地 `Response Topic` + `Correlation Data` 同步 RPC / 写点 / 执行动作应答闭环；<br>- 落地 `Message Expiry Interval` 过期控制拦截、`broker_ingress` 幂等联动与 `$share/` 共享订阅；<br>- 与模块 B `OutboxBuffer` 联调 `ng-replay=true` 断网补传。 | - 断网 60s 后过期控制指令 100% 被拒（返回 `STATUS_EXPIRED`）不触达南向驱动；<br>- 遥测满载洪峰下 `Reply` 泳道 P99 响应延迟 < 50ms。 |
 | **Phase 2.3** | **Eclipse Sparkplug B 3.0 + TCK 互操作认证** | - 引入官方 `sparkplug_b.proto`（`prost` 代码生成）；<br>- 落地完整 `NBIRTH`/`NDEATH`/`DBIRTH`/`DDEATH`/`NDATA`/`DDATA`/`NCMD`/`DCMD`/`STATE` 状态机、`bdSeq` 持久化、`alias` 压缩、Quality 属性与 `is_historical` 补传联动。 | - 通过 **Eclipse Sparkplug 3.0 TCK** Edge Node 全部规范测试项；<br>- 与 **Inductive Automation Ignition**（MQTT Engine）及 **EMQX Sparkplug 桥接**实机联调通过零配置自动发现、Rebirth 与 DCMD 反控。 |
 
@@ -1120,7 +1114,7 @@ flowchart LR
     subgraph S06["本轮重构基线 (Stage 0–6, 已锁定)"]
         BASE1["静态内置插件 + gRPC-UDS SPI"]
         BASE2["SQLite WAL + data/state/northward/ 自治目录"]
-        BASE3["jaq-core 3.1.2 替换 JMESPath + Codec 抽象"]
+        BASE3["jaq-core 3.2.0 替换 JMESPath + Codec 抽象"]
         BASE4["ThingsBoard 拆出单文件二进制 Checkpoint"]
     end
 
@@ -1179,8 +1173,8 @@ flowchart LR
 | **R-03** | `Stage 2 (S2.7)` | `ng-gateway-spi` | 在 `NorthwardError` 中显式提供分类判定 `is_retryable_for_outbox(&self) -> bool`，严格区分 **`Backpressure` / `NotConnected` / `Timeout`（可触发模块 B 溢写重传）** 与 **`PayloadRejected` / `ConfigurationError`（不可重试死信）** 两类终态错误码。 | 模块 B（双轨状态机溢写触发判定与防毒丸死循环） | **已 100% 闭环**：`06`（`ng-gateway-spi::error::NorthwardError` 完整枚举与分类方法） | 单元测试覆盖错误分类穷举匹配 |
 | **R-04** | `Stage 2 (S2.6–S2.7)` | `ng-gateway-spi` / `ng-gateway-types` | 为下行控制抽象 `ControlRequest` / `ControlOutcome`（覆盖 `WritePoint` / `Command`）预留可选路由回执信封字段 **`pub reply_envelope: Option<ReplyEnvelope>`**（携带不透明的 `reply_topic: Option<String>` + `correlation_data: Option<Bytes>`），在请求 → 执行 → 应答全链路原样透传。 | 模块 A（MQTT v5 `Response Topic` + `Correlation Data` 零状态表回传） | **已 100% 闭环**：`02` / `04` / `06`（`ReplyEnvelope` 结构体与 `ControlRequest`/`ControlOutcome` 全链路透传字段） | 下行控制回环测试透传验证 |
 | **R-05** | `Stage 2 (S2.7)` | `ng-gateway-spi` | 抽提并固化 **`#[async_trait] pub trait OutboxBuffer`**（确保 `Option<Box<dyn OutboxBuffer>>` dyn-compatible 零 `E0038`）与 `DeliveryPolicyMode` 枚举（见[第 2.5 节](#25-与本轮-latestdelivery--northwardpluginhandle-的-trait-预留接口)）；本轮运行时仅接受 `DeliveryPolicyMode::LatestOnly`，若配置传入 `DiskStoreAndForward` 返回明确的 `FEATURE_NOT_IMPLEMENTED`（`501`/`422`）而非反序列化报错，保持向前 Schema 稳定。 | 模块 B（P2 无侵入接入 `AppActor`） | **已 100% 闭环**：`06`（`ng-gateway-spi` 固化 `#[async_trait] OutboxBuffer` 与 `DeliveryPolicyMode`）+ `13` §2.5 | 反序列化单测 + API 校验测试 + `Box<dyn OutboxBuffer>` 编译门禁 |
-| **R-06** | `Stage 2 (S2.1 / S2.7)` | `ng-gateway-northward-codec`（并入 `ng-gateway-spi`） | 在以 **`jaq-core 3.1.2` + `jaq-std 3.0.4` + `jaq-json 2.0.3`** 替换 `third-party/jmespath` 时，同步引入统一的 `trait UplinkEncoder: Send + Sync` 抽象，将“输出格式”与“路由模板渲染”解耦，支持输出 `EncodedPayload { bytes: Bytes, format_indicator: PayloadFormatKind, content_type: &'static str }`（区分 UTF-8 JSON 与 Binary Protobuf）。 | 模块 A（JSON / `jaq` / Protobuf / Sparkplug B 共用编解码接口）、模块 C（Kafka Protobuf 升级） | **已 100% 闭环**：`06`（统一 `UplinkEncoder` Trait + `EncodedPayload` 与 `PayloadFormatKind`） | 编解码单元测试验证 JSON 与模拟 Binary 编码器并存 |
-| **R-07** | `Stage 2 (S2.1 / S2.7)` | `ng-gateway-northward-codec`（并入 `ng-gateway-spi`） | 封装 `jaq-core 3.1.2` 为可复用的 `CompiledJaqFilter` 组件（编译期裁剪 `while`/`until`/`repeat`/`recurse` 与递归 `def` 安全子集，并内置 `max_output_bytes` + `max_eval_steps` 防 DoS 护栏），避免将其硬编码在 Kafka/Pulsar 内部，使 `ng-plugin-mqtt` 零重复代码直接复用。 | 模块 A（自定义 JSON 重塑映射） | **已 100% 闭环**：`06`（`jaq-core 3.1.2` 真实 3.x API + `CompiledJaqFilter` 安全子集与步数/体积硬熔断） | 恶意死循环/大输出 `jq` 表达式防 DoS 单测 |
+| **R-06** | `Stage 2 (S2.1 / S2.7)` | `ng-gateway-northward-codec`（并入 `ng-gateway-spi`） | S2.1 已完成映射引擎迁移，S2.7 规划引入统一的 `trait UplinkEncoder: Send + Sync` 抽象，将“输出格式”与“路由模板渲染”解耦，支持输出 `EncodedPayload { bytes: Bytes, format_indicator: PayloadFormatKind, content_type: &'static str }`（区分 UTF-8 JSON 与 Binary Protobuf）。 | 模块 A（JSON / `jaq` / Protobuf / Sparkplug B 共用编解码接口）、模块 C（Kafka Protobuf 升级） | 见 06，编码器抽象留给 S2.7 | 编解码单元测试验证 JSON 与模拟 Binary 编码器并存 |
+| **R-07** | `Stage 2 (S2.1 / S2.7)` | `ng-gateway-northward-codec` | 复用 `CompiledMappedJson` 的纯路径、预编译 jq 与单值校验，遵循统一的规模限制和协作式超时。 | 模块 A（自定义 JSON 重塑映射） | S2.1 原位实施，SPI 迁移留给 S2.7 | 覆盖递归拒绝、单值和输出规模 |
 | **R-08** | `Stage 2 (S2.7)`<br/>*(TB 清理随 `S3.5`)* | `ng-gateway-northward-codec`（并入 `ng-gateway-spi`） | 扩充 `UplinkPayloadConfig`（[payload/mod.rs](../../../ng-gateway-northward-codec/src/payload/mod.rs#L114-L143)）并采用 serde `#[serde(tag = "mode")]` 开放式变体设计，确保 P2 新增 `ProtobufV1` 与 `SparkplugB` 变体不破坏旧配置 JSON 兼容；同步彻底清理 `thingsboard` 中误导性的伪 `protobuf` 选项。 | 模块 A & 模块 C 统一载荷格式枚举 | **已 100% 闭环**：`06`（`UplinkPayloadConfig` 开放式标签枚举 + 清理 `thingsboard` 伪 `protobuf`） | 历史配置 JSON 兼容回归测试 |
 | **R-09** | `Stage 4 (S4.2)` | `ng-gateway-core`（`AppActor`） | 精简重构 [latest_delivery.rs](../../../ng-gateway-core/src/northward/latest_delivery.rs#L1-L120) 与 [actor/mod.rs](../../../ng-gateway-core/src/northward/actor/mod.rs#L1-L150) 剥离配额代码后，将 `AppActor` 对 `LatestDelivery` 的直接持有抽象为内部 `enum DeliveryEngine { Latest(ExclusiveLatestLedger) /* P2: StoreAndForward(Box<dyn OutboxBuffer>) */ }`（及 `Option<Box<dyn OutboxBuffer>>` 挂点与 `is_replay` 透传），隔离调度与存储。 | 模块 B（P2 零重写接入 `AppActor` 主循环） | **已 100% 闭环**：`07`（`AppActor` 引入 `DeliveryEngine` 抽象封装与 `OutboxBuffer` 可选挂点） | 架构审阅确认 `AppActor` 不泄漏 `ExclusiveLatestLedger` 内部槽位细节 |
 | **R-10** | `Stage 3 (S3.1)` +<br/>`Stage 5 (S5.3)`<br/>*(清理随 `S4.3`)* | `ng-gateway-storage` + `ng-gateway-core`（含 Support Bundle `PathGuard`） | 落实 `data/state/northward/` 物理隔离目录规范（`S3.1`）：App 删除事务提交后自动异步清理 `data/state/northward/<plugin>/app_<id>/`（`S4.3`）；Support Bundle **`PathGuard` 硬排除 `data/state/**`**（`S5.3`，仅采集缓冲统计 JSON，绝不打包数百 MiB WAL/Checkpoint 文件），并为未来独立离线备份预留物理隔离边界（本轮不纳入 `VACUUM INTO` 热备）。 | 模块 A（Checkpoint）& 模块 B（WAL 目录治理与防诊断包膨胀） | **已 100% 闭环**：`05`（`data/state/northward/` 物理隔离目录与删除清理契约）+ `12`（`PathGuard` 绝对禁采红线已纳入 `data/state/**` + `SEC-14` 红队门禁） | 集成测试验证删除 App 同步清理状态目录、Support Bundle 0 字节含 `data/state/` |

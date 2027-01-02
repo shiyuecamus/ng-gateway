@@ -13,7 +13,7 @@ use ::tokio_util::sync::CancellationToken as SyncCancellationToken;
 use ng_gateway_models::broker::{BrokerPosition, IngressReceipt};
 use ng_gateway_northward_codec::payload::{
     compiled::{CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
-    UplinkEventKind, UplinkPayloadConfig,
+    ExprDialect, UplinkEventKind, UplinkPayloadConfig,
 };
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
@@ -484,7 +484,7 @@ async fn confirmed_session_close_allows_next_attempt_and_recovers_original_domai
     Ok(())
 }
 
-/// Full mailbox capacity must reject before the deliberately invalid mapping can run.
+/// A full mailbox must reject the request before the empty jq stream can fail evaluation.
 #[tokio::test]
 async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
     let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
@@ -494,10 +494,9 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
     config.uplink.device_connected.topic = "fixed".into();
     config.uplink.device_connected.key = "device".into();
     config.uplink.device_connected.payload = UplinkPayloadConfig::MappedJson {
+        expr_dialect: ExprDialect::JqV1,
         limits: Default::default(),
-        config: [("value".into(), "unknown_fn(@)".into())]
-            .into_iter()
-            .collect(),
+        config: [("value".into(), "empty".into())].into_iter().collect(),
     };
     let sdk_budget = SdkBudget::try_new(1024 * 1024)?;
     let plan = CompiledUplinkPlan::compile(
@@ -577,7 +576,7 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
             handle.submit_delivery(request()).await,
             Err(NorthwardError::QueueFull)
         ),
-        "full count admission must happen before mapping compilation/evaluation"
+        "mailbox admission must precede jq evaluation"
     );
     drop(rx.recv().await.ok_or("dummy queue entry missing")?);
     assert!(matches!(

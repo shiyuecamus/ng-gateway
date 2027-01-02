@@ -16,7 +16,7 @@ arc-swap = { version = "1.9.2" }
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 serde.workspace = true
 serde_repr = { version = "0.1.21" }
-serde_json = { version = "1.0.154" }
+serde_json = { workspace = true }
 async-trait = { version = "0.1.92" }
 tokio-util = { version = "0.7.20", features = ["rt", "io", "codec"] }
 tracing = { version = "0.1.44" }

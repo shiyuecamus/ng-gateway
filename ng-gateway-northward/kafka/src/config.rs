@@ -5,7 +5,9 @@
 //! - This module intentionally mirrors the shape of `ng-plugin-pulsar` for consistent UX.
 
 use ng_gateway_northward_codec::{
-    downlink::EventDownlink, payload::UplinkEventKind, payload::UplinkPayloadConfig,
+    downlink::{DownlinkPayloadConfig, EventDownlink},
+    mapping::MappingError,
+    payload::{UplinkEventKind, UplinkPayloadConfig},
     template::compiled::CompiledRoutingTemplate,
 };
 use ng_gateway_sdk::{
@@ -31,11 +33,14 @@ pub struct KafkaPluginConfig {
 impl PluginConfig for KafkaPluginConfig {}
 
 impl KafkaPluginConfig {
-    /// Validate ordering invariants before any native producer is created.
+    /// Validate every stored mapping before commit, including disabled routes.
     pub(crate) fn validate(&self) -> NorthwardResult<()> {
         self.uplink.producer.validate()?;
         self.downlink.header_limits.validate()?;
         self.downlink.admission.validate()?;
+        let invalid_mapping = |error: MappingError| NorthwardError::ConfigurationError {
+            message: error.to_string(),
+        };
         for (mapping, kind) in [
             (
                 &self.uplink.device_connected,
@@ -48,21 +53,21 @@ impl KafkaPluginConfig {
             (&self.uplink.telemetry, UplinkEventKind::Telemetry),
             (&self.uplink.attributes, UplinkEventKind::Attributes),
         ] {
+            if let UplinkPayloadConfig::MappedJson { config, limits, .. } = &mapping.payload {
+                limits.validate_config(config).map_err(invalid_mapping)?;
+            }
             if mapping.enabled {
-                if let UplinkPayloadConfig::MappedJson { config, limits } = &mapping.payload {
-                    limits
-                        .validate()
-                        .map_err(|error| NorthwardError::ConfigurationError {
-                            message: error.to_string(),
-                        })?;
-                    if config.len() > limits.max_rules {
-                        return Err(NorthwardError::ConfigurationError {
-                            message: "mapped rule count exceeds configured limit".into(),
-                        });
-                    }
-                }
                 CompiledRoutingTemplate::compile(&mapping.topic, kind)?;
                 CompiledRoutingTemplate::compile(&mapping.key, kind)?;
+            }
+        }
+        for route in [
+            &self.downlink.write_point,
+            &self.downlink.command_received,
+            &self.downlink.rpc_response_received,
+        ] {
+            if let DownlinkPayloadConfig::MappedJson { config, limits, .. } = &route.payload {
+                limits.validate_config(config).map_err(invalid_mapping)?;
             }
         }
         Ok(())
@@ -71,7 +76,78 @@ impl KafkaPluginConfig {
 
 #[cfg(test)]
 mod ordering_tests {
-    use super::{CompiledRoutingTemplate, KafkaProducerConfig, UplinkEventKind};
+    use super::{
+        CompiledRoutingTemplate, KafkaPluginConfig, KafkaProducerConfig, NorthwardError,
+        UplinkEventKind,
+    };
+    use std::error::Error as StdError;
+
+    /// Invalid expressions must fail before activation can replace an existing producer.
+    #[test]
+    fn mapped_routes_validate_jq_before_save_even_when_disabled() -> Result<(), Box<dyn StdError>> {
+        for (direction, slot) in [
+            ("uplink", "deviceConnected"),
+            ("uplink", "deviceDisconnected"),
+            ("uplink", "telemetry"),
+            ("uplink", "attributes"),
+            ("downlink", "writePoint"),
+            ("downlink", "commandReceived"),
+            ("downlink", "rpcResponseReceived"),
+        ] {
+            for (master, enabled) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut wire = serde_json::json!({
+                    "connection": {"bootstrapServers":"127.0.0.1:9092"},
+                    (direction): {
+                        "enabled": master,
+                        (slot): {
+                            "enabled": enabled,
+                            "payload": {"mode":"mapped_json", "exprDialect":"jq_v1",
+                                "config": {"value": ".values | length"}}
+                        }
+                    }
+                });
+                let valid: KafkaPluginConfig = serde_json::from_value(wire.clone())?;
+                valid.validate()?;
+                for expr in ["[", "def f: f; f", "range(2)", ".."] {
+                    wire[direction][slot]["payload"]["config"]["value"] = serde_json::json!(expr);
+                    let invalid: KafkaPluginConfig = serde_json::from_value(wire.clone())?;
+                    assert!(
+                        matches!(
+                            invalid.validate(),
+                            Err(NorthwardError::ConfigurationError { .. })
+                        ),
+                        "{direction}.{slot} master={master} enabled={enabled} expr={expr}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Neither route direction may silently inherit a dialect or disable its event deadline.
+    #[test]
+    fn mapped_routes_require_dialect_and_positive_timeout() -> Result<(), Box<dyn StdError>> {
+        for (direction, slot) in [("uplink", "telemetry"), ("downlink", "writePoint")] {
+            let mut wire = serde_json::json!({"connection": {"bootstrapServers":"127.0.0.1:9092"}});
+            wire[direction][slot] = serde_json::json!({
+                "enabled": true,
+                "payload": {"mode": "mapped_json", "config": {"value": ".value"}}
+            });
+            assert!(serde_json::from_value::<KafkaPluginConfig>(wire.clone()).is_err());
+            wire[direction][slot]["payload"]["exprDialect"] = serde_json::json!("unknown");
+            assert!(serde_json::from_value::<KafkaPluginConfig>(wire.clone()).is_err());
+            wire[direction][slot]["payload"]["exprDialect"] = serde_json::json!("jq_v1");
+            let valid: KafkaPluginConfig = serde_json::from_value(wire.clone())?;
+            valid.validate()?;
+            wire[direction][slot]["payload"]["limits"] = serde_json::json!({"evalTimeoutMs": 0});
+            let invalid: KafkaPluginConfig = serde_json::from_value(wire)?;
+            assert!(matches!(
+                invalid.validate(),
+                Err(NorthwardError::ConfigurationError { .. })
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn time_dependent_or_ambiguous_stream_routing_is_rejected() {

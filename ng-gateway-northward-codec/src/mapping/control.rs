@@ -3,7 +3,7 @@ use super::MappingError;
 use ng_gateway_sdk::cancellation::Cancellation;
 use std::{
     io::{ErrorKind as StdErrorKind, Result as StdResult},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Original cancellation and optional absolute deadline, copied without renewing either.
@@ -29,19 +29,27 @@ impl MappingControl {
             cancellation: Some(cancellation),
         }
     }
-    /// Retain the exact monotonic deadline for native observation, never a relative timeout.
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.deadline
+    /// Narrow an existing deadline without renewing the attempt or its cancellation authority.
+    pub(super) fn limited(&self, started: Instant, timeout_ms: u64) -> Result<Self, MappingError> {
+        self.check()?;
+        let local = started
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or(MappingError::Limit("mapping evaluation timeout"))?;
+        let bounded = Self {
+            deadline: Some(self.deadline.map_or(local, |original| original.min(local))),
+            cancellation: self.cancellation.clone(),
+        };
+        bounded.check()?;
+        Ok(bounded)
     }
-    /// A native borrowed callback observes this same original authority.
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancellation
-            .as_ref()
-            .is_some_and(Cancellation::is_cancelled)
-    }
+
     /// Terminal control is checked before admitted work and before publishing its result.
     pub fn check(&self) -> Result<(), MappingError> {
-        if self.is_cancelled() {
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
             return Err(MappingError::Cancelled);
         }
         if self
@@ -80,7 +88,7 @@ mod tests {
     #[test]
     fn original_cancel_and_expired_deadline_are_not_lossy_nulls() -> Result<(), Box<dyn StdError>> {
         let spec: MappedJsonSpec =
-            serde_json::from_value(json!({"rules":[{"outPath":"v","expr":"value"}]}))?;
+            serde_json::from_value(json!({"rules":[{"outPath":"v","expr":".value"}]}))?;
         let compiled = CompiledMappedJson::compile(&spec, &MappingControl::default())?;
         let token = CancellationToken::new();
         let cancellation = Cancellation::from(&token);

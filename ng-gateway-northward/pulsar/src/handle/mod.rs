@@ -3,7 +3,7 @@
 //! `PulsarHandle` is published by the SDK supervisor when the plugin attempt is Ready.
 //! It MUST keep `submit_delivery()` CPU-only and non-blocking: all Pulsar I/O is offloaded
 //! to the session publisher task via a bounded queue, and all routing templates and
-//! JMESPath mappings are pre-compiled once at activation time in [`CompiledUplinkPlan`].
+//! jq mappings are compiled at activation in [`CompiledUplinkPlan`].
 
 use super::payload::EncodedPayload;
 use async_trait::async_trait;

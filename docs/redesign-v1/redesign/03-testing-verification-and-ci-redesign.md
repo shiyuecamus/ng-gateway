@@ -315,7 +315,7 @@ reorder_modules = true
 > |---|---|---|
 > | **Stage 0** | `S0.1` *(Day 1)* | **S0.1 实测通过基线 `deny.toml`**：`allow-wildcard-paths = true`（消灭工作区本地 path 依赖 42 条通配误报）+ 4 个本地 Fork 精确版本 `skip`（配套 `ci-pr.yml` 无例外 SARIF 基线增量比对阻断新增通配与重复声明）；`openssl` / `native-tls` 全禁；`openssl-sys` 允许 `rdkafka-sys`（Kafka 直至 P2 `rskafka` 才去 OpenSSL）；`dnp3 = 1.7.0`（实测 FNV 哈希 `0x61b99a4d`，`wrappers = ["ng-driver-dnp3"]`）；12 条存量 RustSec 按精确 ID 登记并逐条绑定清退会话（含高危 `RUSTSEC-2026-0628` `calamine >= 0.39.0` 归属 `S1.3`）；`multiple-versions = "warn"`、`[bans.workspace-dependencies].duplicates = "warn"`；**暂不启用** `sea-orm`/`sqlx-sqlite` wrapper 与未退场栈禁令 |
 > | **Stage 1** | `S1.3` *(M1)* | 已撤除 `aws-lc-rs`、`pkcs5`、`scrypt` 三个本地 Fork，锁定官方 `aws-lc-rs 1.20.0`。两条旧版本线分别升级至 `rand 0.8.8` 和 `rand 0.9.5`，保留 `rand 0.10.3`。SDK 与 Web 统一使用 `calamine 0.41.0`，锁定 `zip 9.1.3`。电子表格和 ZIP 回归通过，`deny.toml` 已移除 `RUSTSEC-2026-0097` 和 `RUSTSEC-2026-0628` 两条豁免。 |
-> | **Stage 2** | `S2.1`–`S2.8` | ① `S2.1` 迁完 `jaq 3.1` 激活 `jmespath` 禁令，同步升 `url >= 2.5.9`、`serde_json >= 1.0.157` 并销账 `RUSTSEC-2026-0592/0649/0650/0659`；② `S2.2` 切上游 `sfio-rustls-config 0.4.0`，移出 `skip` 并激活 `{ name = "sfio-rustls-config", wrappers = ["dnp3"] }`；③ `S2.5` 切上游 `tokio 1.55.1` 禁本地 patch；④ `S2.8` 升 `zbus >= 6.12.0` 并销账 `RUSTSEC-2026-0724/0740/0752` |
+> | **Stage 2** | `S2.1`–`S2.8` | ① `S2.1` 已切换到 `jaq-core 3.2.0` 并激活 `jmespath` 禁令，锁定 `url 2.5.9` 和 `serde_json 1.0.158`，移除四条豁免  `RUSTSEC-2026-0592/0649/0650/0659`；② `S2.2` 切上游 `sfio-rustls-config 0.4.0`，移出 `skip` 并激活 `{ name = "sfio-rustls-config", wrappers = ["dnp3"] }`；③ `S2.5` 切上游 `tokio 1.55.1` 禁本地 patch；④ `S2.8` 升 `zbus >= 6.12.0` 并销账 `RUSTSEC-2026-0724/0740/0752` |
 > | **Stage 3** | `S3.1`–`S3.2` | ① `S3.1` 合并 `repository→storage` 并升级 `sea-orm 2.0.4`、删 `sea-orm`/`sqlx-sqlite`/`futures-intrusive` Fork，移出 `sqlx-sqlite` 的 `skip`，激活 `{ name = "sea-orm", wrappers = ["ng-gateway-storage"] }` 与 `futures-intrusive` 禁令，并处理 `RUSTSEC-2026-0543` (`chrono`)；② `S3.2` 迁完 `prometheus-client 0.26.0` 激活旧版 `prometheus` 禁令 |
 > | **Stage 4** | `S4.4`–`S4.7` | ① `S4.4` 组合根静态化 + 删旧 `native`/`core/network` 后激活 `libloading` 与 `{ name = "zbus", wrappers = ["ng-netd"] }`；② `S4.5` 迁完 Axum 0.8 移出 `actix-http`/`h2` 的 `skip`，销账 `RUSTSEC-2026-0443/0594`，激活 `actix-*`/`awc` 禁令与 `{ name = "axum", wrappers = ["ng-gateway-web"] }`；③ `S4.7` 解散 `runtime`/`triomphe` 与收口 Rust 2024 后，激活 `{ name = "sqlx-sqlite", wrappers = ["sqlx"] }`、`maitake-sync`/`triomphe`/`once_cell` 禁令，并将 `multiple-versions` 与 `[bans.workspace-dependencies].duplicates` 恢复收紧为 `"deny"` |
 > | **Stage 5** | `S5.1`–`S5.2` | 外部插件 gRPC-UDS 与 `ng-gateway-plugin-sdk` 落地后激活 `tonic` (`wrappers = ["ng-gateway-core", "ng-gateway-plugin-sdk"]`，对齐文档 01 32-Crate 命名——外部插件宿主归属 `ng-gateway-core`，无独立 `ng-gateway-plugin-host` Crate) |
@@ -331,7 +331,7 @@ reorder_modules = true
 
 ```toml
 # ═══════════════════════════════════════════════════════════════════════════
-# cargo-deny 0.22.3 供应链安全、许可证合规与架构边界配置（S0.1 实测通过基线）
+# cargo-deny 0.22.3 供应链安全、许可证合规与架构边界配置（S0.1 历史快照。S2.1 已启用旧映射引擎禁令，当前豁免见根 deny.toml）
 # 运行命令：cargo deny check
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -1939,7 +1939,7 @@ pnpm --dir ng-gateway-ui/apps/web-antd exec playwright test tests/e2e/authentica
 ### Stage 2–4（`S2.1`–`S4.7`，M2 & M3 Gate）：测试金字塔重构、门禁分步激活与全仓 Rust 2024 收口
 - [ ] **Stage 2 (`S2.1`–`S2.9`) 外围 Fork 禁令与新底座测试落地**：
   - 改造全部协议互操作测试为 `interop_*` + `#[ignore]` 标准形态，脱离旧 `prepare-peers` 壳子；拆解 3 个巨型单文件测试（`iec61850/tests/unit/mod.rs`、`core/tests/unit/southward/ingress/mod.rs`、`ethernet-ip/tests/unit/handle/mod.rs`）；
-  - 随 `S2.1`→`S2.2`→`S2.5` 依次激活 `deny.toml` 中的 `jmespath` 禁令、`sfio-rustls-config` 本地 patch 禁令（仅豁免 `dnp3` 引用 crates.io `0.4.0`）与 `tokio` Fork 禁令；
+  - `S2.1` 已激活 `deny.toml` 中的 `jmespath` 禁令。后续由 `S2.2` 和 `S2.5` 依次激活 `sfio-rustls-config` 本地 patch 禁令（仅豁免 `dnp3` 引用 crates.io `0.4.0`）与 `tokio` Fork 禁令；
   - 随 `S2.6`–`S2.9` 直上 Rust 2024 落位 `types`/`macros`/`spi`/`ng-netd`/`ng-iec61850-lint`，将 `schema_smoke.rs` 从 `iec61850` 移入 `ng-iec61850-lint/tests/schema_smoke.rs`。
 - [ ] **Stage 3 (`S3.1`–`S3.5`，M2 Gate) 存储/指标/14 静态驱动门禁激活**：
   - `S3.1` 补齐 SQLite `WAL + FULL` + `sea-orm-migration`（含 `menu id:20` 迁移、删 `EXPECTED_SCHEMA_HASH`、`EXPLAIN QUERY PLAN` 索引回归与 AES-GCM/Argon2id 测试），收窄 `sea-orm`/`sqlx-sqlite` `wrappers = ["ng-gateway-storage"]` 并激活 `sea-orm`/`sqlx-sqlite`/`futures-intrusive` Fork 禁令；

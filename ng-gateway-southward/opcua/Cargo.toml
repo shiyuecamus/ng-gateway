@@ -21,7 +21,7 @@ bytes = { version = "1.12.1" }
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 serde.workspace = true
 serde_repr = { version = "0.1.21" }
-serde_json = { version = "1.0.154" }
+serde_json = { workspace = true }
 async-trait = { version = "0.1.92" }
 chrono = { version = "0.4.45" }
 # This exact native version provides the audited absolute-deadline control API.
@@ -32,7 +32,7 @@ async-opcua-types = { workspace = true }
 futures = { version = "0.3.34" }
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
 tracing = { version = "0.1.44" }
-url = { version = "2.5.8" }
+url = { workspace = true }
 sync_wrapper = "1.0.2"
 tempfile = "3.27.0"
 base64 = "0.23.1"

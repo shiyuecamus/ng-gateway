@@ -4,7 +4,6 @@ use crate::{
     mapping::control::MappingControl,
     payload::{ControlledWriter, PayloadBuffer},
 };
-use jmespath::Context;
 use serde::{
     de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -28,18 +27,18 @@ pub(super) struct Stats {
 pub(super) fn check_value(
     value: &Value,
     limits: &MappingLimits,
-    context: &mut Context<'_>,
+    control: &MappingControl,
 ) -> Result<Stats, MappingError> {
     fn walk(
         value: &Value,
         depth: usize,
         limits: &MappingLimits,
-        ctx: &mut Context<'_>,
+        control: &MappingControl,
     ) -> Result<Stats, MappingError> {
         if depth > limits.max_depth {
             return Err(MappingError::Limit("input/output value depth"));
         }
-        ctx.work(1).map_err(super::native_error)?;
+        control.check()?;
         let mut out = Stats {
             nodes: 1,
             bytes: 0,
@@ -48,21 +47,13 @@ pub(super) fn check_value(
         match value {
             Value::String(text) => {
                 out.bytes = text.len();
-                ctx.work(text.len()).map_err(super::native_error)?;
             }
             Value::Number(number) => {
-                let mut count = Length {
-                    used: 0,
-                    limit: limits.max_value_bytes,
-                };
-                serde_json::to_writer(&mut count, number)
-                    .map_err(|_| MappingError::Limit("input number bytes"))?;
-                out.bytes = count.used;
-                ctx.work(out.bytes).map_err(super::native_error)?;
+                out.bytes = number.as_str().len();
             }
             Value::Array(values) => {
                 for value in values {
-                    let child = walk(value, depth + 1, limits, ctx)?;
+                    let child = walk(value, depth + 1, limits, control)?;
                     out.nodes = out.nodes.saturating_add(child.nodes);
                     out.bytes = out.bytes.saturating_add(child.bytes);
                     out.depth = out.depth.max(child.depth);
@@ -73,8 +64,7 @@ pub(super) fn check_value(
             }
             Value::Object(values) => {
                 for (key, value) in values {
-                    ctx.work(key.len()).map_err(super::native_error)?;
-                    let child = walk(value, depth + 1, limits, ctx)?;
+                    let child = walk(value, depth + 1, limits, control)?;
                     out.nodes = out.nodes.saturating_add(child.nodes);
                     out.bytes = out
                         .bytes
@@ -93,7 +83,7 @@ pub(super) fn check_value(
         }
         Ok(out)
     }
-    walk(value, 1, limits, context)
+    walk(value, 1, limits, control)
 }
 
 /// Serialize borrowed domain data only into a fallible, byte-bounded input receiver.
@@ -138,7 +128,6 @@ pub(crate) fn decode(
     let mut state = State {
         limits,
         nodes: 0,
-        work: limits.max_work_units,
         failure: None,
         control,
     };
@@ -152,9 +141,7 @@ pub(crate) fn decode(
         parser.end()?;
         Ok(value)
     })();
-    if result.is_ok() {
-        control.check()?;
-    }
+    control.check()?;
     result.map_err(|error| {
         state
             .failure
@@ -167,7 +154,6 @@ pub(crate) fn decode(
 struct State<'a> {
     limits: &'a MappingLimits,
     nodes: usize,
-    work: usize,
     failure: Option<MappingError>,
     control: &'a MappingControl,
 }
@@ -188,10 +174,6 @@ impl State<'_> {
         if self.nodes > self.limits.max_value_nodes {
             return Err(self.refuse("mapping input nodes"));
         }
-        self.work = self
-            .work
-            .checked_sub(raw.len().saturating_add(1))
-            .ok_or_else(|| self.refuse("mapping input work"))?;
         match raw.as_bytes().first().copied() {
             Some(b'{') => {
                 let mut parser = SerdeJsonDeserializer::from_str(raw);
@@ -263,17 +245,32 @@ impl<'de> Visitor<'de> for Container<'_, '_> {
         Ok(Value::Object(output))
     }
 }
-struct Length {
-    used: usize,
+
+/// Count escaped JSON bytes, including punctuation, before returning a mapped object.
+pub(super) fn check_encoded_size(
+    value: &Value,
     limit: usize,
+    control: &MappingControl,
+) -> Result<(), MappingError> {
+    let mut counter = Length { remaining: limit };
+    let mut writer = ControlledWriter {
+        output: &mut counter,
+        control,
+    };
+    let result = serde_json::to_writer(&mut writer, value);
+    control.check()?;
+    result.map_err(|_| MappingError::Limit("mapped JSON bytes"))
+}
+
+struct Length {
+    remaining: usize,
 }
 impl Write for Length {
     fn write(&mut self, value: &[u8]) -> StdResult<usize> {
-        self.used = self
-            .used
-            .checked_add(value.len())
-            .filter(|size| *size <= self.limit)
-            .ok_or(StdErrorKind::InvalidData)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(value.len())
+            .ok_or(StdErrorKind::FileTooLarge)?;
         Ok(value.len())
     }
     fn flush(&mut self) -> StdResult<()> {

@@ -19,7 +19,7 @@ tokio = { version = "1.53.3", features = ["full", "tracing"] }
 tracing = { version = "0.1.44" }
 async-trait = { version = "0.1.92" }
 serde.workspace = true
-serde_json = { version = "1.0.154" }
+serde_json = { workspace = true }
 anyhow = { version = "1.0.104" }
 arc-swap = { version = "1.9.2" }
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }

@@ -46,7 +46,6 @@ logs/
 !/third-party/actix-http/Cargo.lock
 !/third-party/actix-server/Cargo.lock
 !/third-party/flate2/Cargo.lock
-!/third-party/jmespath/Cargo.lock
 !/third-party/sfio-rustls-config/Cargo.lock
 /readme.txt
 */*.dylib

@@ -558,15 +558,14 @@ CREATE INDEX ix_iec61850_channel_enabled ON iec61850_channel_binding(channel_id,
 #### 1.2.7 域 E：北向应用、订阅与低频扩展（3 张表）
 
 ```sql
--- 17. app: 北向应用实例（含不可变 uid 与 jaq 表达式方言版本标记，config 敏感凭据 AES-256-GCM 加密）
+-- 17. app: 北向应用实例（含不可变 uid，config 敏感凭据 AES-256-GCM 加密）
 CREATE TABLE app (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     uid           TEXT    NOT NULL UNIQUE CHECK (length(uid) = 36),            -- 不可变稳定逻辑 UUID (AppUid)，绑定 config_json / app_ext 密文 AAD
     plugin_id     INTEGER NOT NULL REFERENCES plugin(id) ON DELETE RESTRICT,
     name          TEXT    NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
     description   TEXT    NULL     CHECK (description IS NULL OR length(description) <= 512),
-    expr_dialect  TEXT    NOT NULL DEFAULT 'jaq_v1' CHECK (expr_dialect IN ('jaq_v1')), -- mapped_json 表达式引擎方言版本（防旧 JMESPath 误算）
-    config_json   TEXT    NOT NULL CHECK (json_valid(config_json)),            -- 含 EncryptedSecret 纯字符串信封
+    config_json   TEXT    NOT NULL CHECK (json_valid(config_json)),            -- 含 EncryptedSecret 纯字符串信封。每条 mapped_json 路由的 payload 必须显式声明 "exprDialect": "jq_v1"
     retry_policy  TEXT    NOT NULL CHECK (json_valid(retry_policy)),
     queue_policy  TEXT    NOT NULL CHECK (json_valid(queue_policy)),
     status        INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0, 1)),         -- 0=Enabled, 1=Disabled
